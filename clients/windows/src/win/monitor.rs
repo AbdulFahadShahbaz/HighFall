@@ -17,7 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
-use crate::hooks::{self, KeyEdge, ModTracker, Pumped};
+/// Key edges for push to talk (also `crate::hooks::KeyEdge`).
+pub use crate::hooks::KeyEdge;
+use crate::hooks::{self, ModTracker, Pumped};
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 /// The key-edge observer of [`Monitor::start_with_keys`]. It runs on the
@@ -73,9 +75,12 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let edge = match MODS.try_lock() {
-            Ok(mut mods) => hooks::key_edge(wparam.0 as u32, k.vkCode, k.flags.0, k.dwExtraInfo, &mut mods),
-            Err(_) => None,
+        let (edge, held) = match MODS.try_lock() {
+            Ok(mut mods) => {
+                let edge = hooks::key_edge(wparam.0 as u32, k.vkCode, k.flags.0, k.dwExtraInfo, &mut mods);
+                (edge, mods.0)
+            }
+            Err(_) => (None, 0),
         };
         if let (Some(edge), Some(keys)) = (edge, KEYS.get())
             && let Ok(guard) = keys.try_lock()
@@ -83,7 +88,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         {
             observe(edge);
         }
-        let talk_key = hooks::is_talk_key(k.vkCode, hooks::talk_chord());
+        let talk_key = hooks::is_talk_key(k.vkCode, held, hooks::talk_chord());
         forward(
             hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
             talk_key,

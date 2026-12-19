@@ -155,13 +155,20 @@ pub fn talk_chord() -> Option<(u32, u8)> {
     (v & (1 << 40) != 0).then_some((((v >> 8) & 0xFFFF_FFFF) as u32, (v & 0xFF) as u8))
 }
 
-/// Whether a key press is part of the talk chord: its key, or one of its
-/// modifiers. Pure; the monitor passes [`talk_chord`].
-pub fn is_talk_key(vk: u32, chord: Option<(u32, u8)>) -> bool {
+/// Whether a key event is part of the talk chord: one of its modifiers, or
+/// its key while all of the chord's modifiers are held (`held`, the bits
+/// [`ModTracker`] follows). The key alone (a plain Space for Ctrl+Space) is
+/// the user typing, so it still takes over. Pure; the monitor passes
+/// [`talk_chord`].
+pub fn is_talk_key(vk: u32, held: u8, chord: Option<(u32, u8)>) -> bool {
     let Some((key, mods)) = chord else {
         return false;
     };
-    vk == key || (modifier_bit(vk) != 0 && mods & modifier_bit(vk) != 0)
+    let bit = modifier_bit(vk);
+    if bit != 0 {
+        return mods & bit != 0;
+    }
+    vk == key && held & mods == mods
 }
 
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
@@ -281,11 +288,14 @@ mod tests {
     #[test]
     fn the_talk_chord_is_stored_and_its_keys_are_known() {
         let chord = Some((0x20, MOD_CTRL));
-        assert!(is_talk_key(0x20, chord));
-        assert!(is_talk_key(0xA3, chord), "right ctrl is part of it");
-        assert!(!is_talk_key(0xA0, chord), "shift is not");
-        assert!(!is_talk_key(0x41, chord));
-        assert!(!is_talk_key(0x20, None));
+        assert!(is_talk_key(0x20, MOD_CTRL, chord), "Space with Ctrl held");
+        assert!(!is_talk_key(0x20, 0, chord), "a plain Space is typing");
+        assert!(!is_talk_key(0x20, MOD_SHIFT, chord));
+        assert!(is_talk_key(0x20, MOD_CTRL | MOD_SHIFT, chord));
+        assert!(is_talk_key(0xA3, 0, chord), "right ctrl is part of it");
+        assert!(!is_talk_key(0xA0, MOD_CTRL, chord), "shift is not");
+        assert!(!is_talk_key(0x41, MOD_CTRL, chord));
+        assert!(!is_talk_key(0x20, MOD_CTRL, None));
         set_talk_chord(chord);
         assert_eq!(talk_chord(), chord);
         set_talk_chord(None);

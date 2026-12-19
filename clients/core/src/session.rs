@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{self, AxAction, Backends, Clipboard, Opener, Overlay};
+use crate::backend::{self, AxAction, Backends};
+/// The app-side seams, also at `backend::*`.
+pub use crate::backend::{Clipboard, OpenResult, Opener, Overlay};
 use crate::lines::{self, Line, PointAt};
 use crate::media::{self, MediaKind};
 use crate::owner;
