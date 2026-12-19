@@ -161,6 +161,38 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
         .collect()
 }
 
+/// `windows` without those of `pid` (this process: Freefall's own windows
+/// are never shared or bound, F25).
+pub fn without_pid(windows: Vec<(isize, WindowInfo)>, pid: u32) -> Vec<(isize, WindowInfo)> {
+    windows.into_iter().filter(|(_, w)| w.owner.pid != pid).collect()
+}
+
+/// One app the user can pick for Private mode: (pid, executable file name,
+/// title of its topmost window, why it cannot be shared). One entry per
+/// process, topmost first; only apps with a window on screen; never this
+/// process (`own_pid`). `image` reads a pid's image path, `title` a window's.
+pub fn shareable_windows(
+    raws: &[RawWindow],
+    image: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+    own_pid: u32,
+) -> Vec<(u32, String, String, Option<String>)> {
+    let mut out: Vec<(u32, String, String, Option<String>)> = Vec::new();
+    for w in raws.iter().filter(|w| w.on_screen()) {
+        let (pid, _) = owner(w);
+        if pid == own_pid || out.iter().any(|(p, ..)| *p == pid) {
+            continue;
+        }
+        let Some(path) = image(pid) else {
+            continue;
+        };
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        let refused = refusal(&exe);
+        out.push((pid, exe, title(w.hwnd), refused));
+    }
+    out
+}
+
 /// The target's windows to capture in Private mode, bottom first (paint
 /// order), so where two of its windows overlap the upper one wins.
 pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> Vec<(isize, [f64; 4])> {
@@ -356,6 +388,36 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shareable_apps_are_one_per_process_never_ours_and_say_refusals() {
+        let mut hidden = raw(4, 40, [0, 0, 10, 10]);
+        hidden.iconic = true;
+        let raws = vec![
+            raw(1, 10, [0, 0, 100, 100]),
+            raw(2, 10, [0, 0, 50, 50]),
+            raw(3, 99, [0, 0, 50, 50]),
+            hidden,
+            raw(5, 50, [0, 0, 50, 50]),
+            raw(6, 60, [0, 0, 50, 50]),
+        ];
+        let image = |pid: u32| match pid {
+            10 => Some(r"C:\Windows\notepad.exe".to_string()),
+            50 => Some(r"C:\Program Files\WindowsApps\WindowsTerminal.exe".to_string()),
+            60 => None,
+            _ => Some("other.exe".to_string()),
+        };
+        let title = |h: isize| format!("window {h}");
+        let apps = shareable_windows(&raws, &image, &title, 99);
+        assert_eq!(apps.len(), 2, "{apps:?}");
+        assert_eq!(apps[0], (10, "notepad.exe".into(), "window 1".into(), None));
+        assert_eq!(apps[1].1, "WindowsTerminal.exe");
+        assert!(apps[1].3.as_deref().unwrap().contains("Windows Terminal"));
+        let infos = window_infos(&raws, &|_| Some(1));
+        let kept = without_pid(infos, 99);
+        assert!(kept.iter().all(|(_, w)| w.owner.pid != 99));
+        assert_eq!(kept.len(), 5, "only ours left out");
     }
 
     #[test]

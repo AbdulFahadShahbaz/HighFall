@@ -6,8 +6,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
-use crate::plan::{Held, PlannedEvent};
+use crate::backend::{
+    Accessibility, AxAction, Backends, Capture, Clipboard, Frame, Input, OpenResult, Opener, Overlay,
+};
+use crate::plan::{Held, Mapping, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
@@ -71,6 +73,7 @@ impl Capture for FakeCapture {
             width: FIXTURE_SIZE[0],
             height: FIXTURE_SIZE[1],
             owner,
+            changed_rect: None,
         })
     }
 }
@@ -223,4 +226,70 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         },
         handles,
     )
+}
+
+/// One overlay line: verb, line, element rect, mode.
+pub type OverlayLine = (String, String, Option<[f64; 4]>, Mode);
+
+/// Records every line the session hands its overlay. `refuse` makes the next
+/// lines fail with that error (`draw_limit`, `draw_paused`, ...).
+#[derive(Default, Clone)]
+pub struct FakeOverlay {
+    pub lines: Rc<RefCell<Vec<OverlayLine>>>,
+    pub clears: Rc<RefCell<u32>>,
+    pub refuse: Rc<RefCell<Option<String>>>,
+}
+
+impl Overlay for FakeOverlay {
+    fn line(
+        &mut self,
+        verb: &str,
+        line: &str,
+        _mapping: &Mapping,
+        element: Option<[f64; 4]>,
+        mode: Mode,
+    ) -> Result<&'static str, String> {
+        if let Some(why) = self.refuse.borrow().clone() {
+            return Err(why);
+        }
+        self.lines
+            .borrow_mut()
+            .push((verb.to_string(), line.to_string(), element, mode));
+        Ok("overlay")
+    }
+    fn clear(&mut self) {
+        *self.clears.borrow_mut() += 1;
+    }
+}
+
+/// Opens nothing: records the names and answers what `answer` says
+/// (default: an app, opened, via "fake").
+#[derive(Default, Clone)]
+pub struct FakeOpener {
+    pub opened: Rc<RefCell<Vec<(String, bool)>>>,
+    pub answer: Rc<RefCell<Option<Result<OpenResult, String>>>>,
+}
+
+impl Opener for FakeOpener {
+    fn open(&mut self, name: &str, background: bool) -> Result<OpenResult, String> {
+        self.opened.borrow_mut().push((name.to_string(), background));
+        self.answer.borrow().clone().unwrap_or(Ok(OpenResult {
+            kind: "app",
+            opened_app: Some(name.to_string()),
+            via: "fake",
+        }))
+    }
+}
+
+/// Keeps the pictures instead of touching the real clipboard.
+#[derive(Default, Clone)]
+pub struct FakeClipboard {
+    pub pngs: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+
+impl Clipboard for FakeClipboard {
+    fn put_png(&mut self, png: &[u8]) -> Result<(), String> {
+        self.pngs.borrow_mut().push(png.to_vec());
+        Ok(())
+    }
 }

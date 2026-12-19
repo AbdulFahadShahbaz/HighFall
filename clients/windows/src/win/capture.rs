@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame};
+use freefall_client_core::backend::{Capture, Frame, HELD_PREFIX, UNCHANGED_PREFIX};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -37,6 +37,7 @@ use windows::core::{BOOL, Interface};
 use super::jpeg::Jpeg;
 use super::probe;
 use crate::frame::{self, Bgra, Layer};
+use crate::frame_gate::FrameGate;
 use crate::winlist;
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -253,7 +254,17 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Runs on every frame before it is encoded (the app's password mask,
+    /// `secure_mask::apply`): the image (fitted) and the global region it
+    /// shows. An error holds the frame back (`frames_held`).
+    filter: Option<FrameFilter>,
+    /// Sends a frame only when the screen changed, or as a heartbeat.
+    gate: Option<FrameGate>,
+    started: Instant,
 }
+
+/// See [`WinCapture::set_filter`].
+pub type FrameFilter = Box<dyn FnMut(&mut Bgra, [f64; 4]) -> Result<(), String>>;
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
@@ -277,7 +288,21 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            filter: None,
+            gate: None,
+            started: Instant::now(),
         })
+    }
+
+    /// A per-frame hook (password masking): see the `filter` field.
+    pub fn set_filter(&mut self, filter: FrameFilter) {
+        self.filter = Some(filter);
+    }
+
+    /// Gate frames: unchanged ones are not sent (UNCHANGED_PREFIX), changed
+    /// ones carry `changed_rect`. The CLI runs without one.
+    pub fn set_gate(&mut self, gate: FrameGate) {
+        self.gate = Some(gate);
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -331,13 +356,25 @@ impl WinCapture {
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)
     }
 
-    fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::fit(img, frame::MAX_EDGE);
+    fn encode(&mut self, img: Bgra, owner: Option<TargetBinding>, region: [f64; 4]) -> Result<Frame, String> {
+        let mut img = frame::fit(img, frame::MAX_EDGE);
+        if let Some(filter) = self.filter.as_mut() {
+            filter(&mut img, region).map_err(|why| format!("{HELD_PREFIX}{why}"))?;
+        }
+        let mut changed_rect = None;
+        if let Some(gate) = self.gate.as_mut() {
+            let now = self.started.elapsed().as_millis() as u64;
+            match gate.check(&img, now) {
+                None => return Err(UNCHANGED_PREFIX.into()),
+                Some(r) => changed_rect = r.map(|r| r.map(f64::from)),
+            }
+        }
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,
             height: img.height,
             owner,
+            changed_rect,
         })
     }
 }
@@ -391,12 +428,12 @@ impl Capture for WinCapture {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            return self.encode(img, None);
+            return self.encode(img, None, plan.region);
         };
         // Private mode: only the bound instance's own windows, each from its
         // own capture item. Anything missing fails closed.
         let target = self.target.ok_or("capture: Private mode without a bound target")?;
-        let windows = probe::windows();
+        let windows = winlist::without_pid(probe::windows(), crate::own_windows::own_pid());
         let order = winlist::paint_order(&windows, target);
         let mut wanted: Vec<(isize, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect) in order {
@@ -442,6 +479,6 @@ impl Capture for WinCapture {
             })
             .collect();
         let img = frame::composite(plan.region, &layers);
-        self.encode(img, Some(target))
+        self.encode(img, Some(target), plan.region)
     }
 }

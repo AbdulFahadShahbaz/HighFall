@@ -9,6 +9,8 @@
 //! and counts as the user's, which is the safe side. Background mode posts
 //! window messages that never pass through these hooks.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use freefall_client_core::safety::{UserEvent, UserEventKind};
 
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -66,6 +68,100 @@ pub fn counts_as_user_input(e: &UserEvent) -> bool {
             e.kind,
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll
         )
+}
+
+/// Modifier bits of a [`KeyEdge`] and of the talk chord.
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_SHIFT: u8 = 4;
+pub const MOD_WIN: u8 = 8;
+
+/// The modifier bit a virtual key is (either side), or 0.
+pub fn modifier_bit(vk: u32) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => MOD_SHIFT,
+        0x11 | 0xA2 | 0xA3 => MOD_CTRL,
+        0x12 | 0xA4 | 0xA5 => MOD_ALT,
+        0x5B | 0x5C => MOD_WIN,
+        _ => 0,
+    }
+}
+
+/// The modifiers held down, followed from the key stream on the hook
+/// thread (no GetAsyncKeyState in a hook).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModTracker(pub u8);
+
+impl ModTracker {
+    pub fn on_key(&mut self, vk: u32, down: bool) {
+        let bit = modifier_bit(vk);
+        if down {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+/// One key going down or up, for the app's push to talk (the hook sees key
+/// releases; RegisterHotKey does not). `mods` are the modifiers held with
+/// it; `injected` is set for input another program (or the agent) posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEdge {
+    Down { vk: u32, mods: u8, injected: bool },
+    Up { vk: u32, mods: u8, injected: bool },
+}
+
+/// LLKHF_INJECTED in KBDLLHOOKSTRUCT.flags.
+pub const LLKHF_INJECTED: u32 = 0x10;
+
+/// KBDLLHOOKSTRUCT fields to a key edge, updating `mods`. Agent input
+/// (tagged) counts as injected too.
+pub fn key_edge(wparam: u32, vk: u32, flags: u32, extra: usize, mods: &mut ModTracker) -> Option<KeyEdge> {
+    let injected = flags & LLKHF_INJECTED != 0 || extra as i64 == freefall_client_core::safety::EVENT_TAG;
+    match wparam {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            mods.on_key(vk, true);
+            Some(KeyEdge::Down {
+                vk,
+                mods: mods.0,
+                injected,
+            })
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            mods.on_key(vk, false);
+            Some(KeyEdge::Up {
+                vk,
+                mods: mods.0,
+                injected,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The talk chord (`vk`, modifier bits), stored for the hook thread. Its
+/// presses never stop a typed line (`counts_as_user_input` is for the
+/// user's other keys): holding it to talk is not taking over.
+static TALK_CHORD: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_talk_chord(chord: Option<(u32, u8)>) {
+    let v = chord.map_or(0, |(vk, mods)| (1 << 40) | ((vk as u64) << 8) | mods as u64);
+    TALK_CHORD.store(v, Ordering::SeqCst);
+}
+
+pub fn talk_chord() -> Option<(u32, u8)> {
+    let v = TALK_CHORD.load(Ordering::SeqCst);
+    (v & (1 << 40) != 0).then_some((((v >> 8) & 0xFFFF_FFFF) as u32, (v & 0xFF) as u8))
+}
+
+/// Whether a key press is part of the talk chord: its key, or one of its
+/// modifiers. Pure; the monitor passes [`talk_chord`].
+pub fn is_talk_key(vk: u32, chord: Option<(u32, u8)>) -> bool {
+    let Some((key, mods)) = chord else {
+        return false;
+    };
+    vk == key || (modifier_bit(vk) != 0 && mods & modifier_bit(vk) != 0)
 }
 
 /// KBDLLHOOKSTRUCT fields to an event. `extra` is dwExtraInfo.
@@ -148,6 +244,52 @@ mod tests {
         assert_eq!(mouse(WM_MOUSEHWHEEL, 0, 0.0).unwrap().kind, UserEventKind::Scroll);
         assert!(mouse(0x0999, 0, 0.0).is_none());
         assert!(keyboard(0x0999, VK_ESCAPE, 0, 0.0).is_none());
+    }
+
+    #[test]
+    fn key_edges_follow_the_modifiers_and_mark_injected_input() {
+        let mut mods = ModTracker::default();
+        assert_eq!(
+            key_edge(WM_KEYDOWN, 0xA2, 0, 0, &mut mods),
+            Some(KeyEdge::Down {
+                vk: 0xA2,
+                mods: MOD_CTRL,
+                injected: false
+            })
+        );
+        assert_eq!(
+            key_edge(WM_KEYDOWN, 0x20, LLKHF_INJECTED, 0, &mut mods),
+            Some(KeyEdge::Down {
+                vk: 0x20,
+                mods: MOD_CTRL,
+                injected: true
+            })
+        );
+        assert_eq!(
+            key_edge(WM_KEYUP, 0x20, 0, EXTRA_INFO, &mut mods),
+            Some(KeyEdge::Up {
+                vk: 0x20,
+                mods: MOD_CTRL,
+                injected: true
+            })
+        );
+        key_edge(WM_SYSKEYUP, 0xA3, 0, 0, &mut mods);
+        assert_eq!(mods.0, 0);
+        assert_eq!(key_edge(0x0999, 0x20, 0, 0, &mut mods), None);
+    }
+
+    #[test]
+    fn the_talk_chord_is_stored_and_its_keys_are_known() {
+        let chord = Some((0x20, MOD_CTRL));
+        assert!(is_talk_key(0x20, chord));
+        assert!(is_talk_key(0xA3, chord), "right ctrl is part of it");
+        assert!(!is_talk_key(0xA0, chord), "shift is not");
+        assert!(!is_talk_key(0x41, chord));
+        assert!(!is_talk_key(0x20, None));
+        set_talk_chord(chord);
+        assert_eq!(talk_chord(), chord);
+        set_talk_chord(None);
+        assert_eq!(talk_chord(), None);
     }
 
     #[test]

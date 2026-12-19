@@ -19,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WindowFromPoint,
 };
 
 use super::{monitor, probe};
@@ -79,6 +80,7 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
 }
 
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+    crate::injected::mark_acting(crate::injected::now_ms());
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
@@ -182,6 +184,7 @@ fn send(records: &[Record]) -> usize {
     if inputs.is_empty() {
         return records.len();
     }
+    crate::injected::mark_acting(crate::injected::now_ms());
     // SAFETY: a slice of fully initialized INPUT records.
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
@@ -216,6 +219,24 @@ impl WinInput {
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
+        {
+            // Never a click on Freefall's own windows (F25).
+            let mut cursor = POINT::default();
+            // SAFETY: a plain read.
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let own_at = |x: f64, y: f64| {
+                // SAFETY: plain queries; the handle is only compared.
+                let root = unsafe {
+                    let h = WindowFromPoint(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    });
+                    GetAncestor(h, GA_ROOT)
+                };
+                crate::own_windows::blocks_click(root.0 as isize, (x.floor() as i32, y.floor() as i32)).unwrap_or(false)
+            };
+            keys::refuse_own_windows(events, (cursor.x as f64, cursor.y as f64), &own_at)?;
+        }
         if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.

@@ -23,8 +23,13 @@
 pub mod background;
 pub mod brain;
 pub mod frame;
+pub mod frame_gate;
 pub mod hooks;
+pub mod injected;
 pub mod keys;
+pub mod launch_match;
+pub mod own_windows;
+pub mod secure_mask;
 pub mod uia;
 pub mod winlist;
 

@@ -79,6 +79,34 @@ const NAMED: &[(&str, u16)] = &[
     ("mute", 0xAD),
     ("volumedown", 0xAE),
     ("volumeup", 0xAF),
+    // Beyond the brain's macOS names: keys only a PC keyboard has (F31
+    // chords, `key` lines naming them).
+    ("pause", 0x13),
+    ("printscreen", 0x2C),
+    ("insert", 0x2D),
+    ("apps", 0x5D),
+    ("menu", 0x5D),
+    ("num0", 0x60),
+    ("num1", 0x61),
+    ("num2", 0x62),
+    ("num3", 0x63),
+    ("num4", 0x64),
+    ("num5", 0x65),
+    ("num6", 0x66),
+    ("num7", 0x67),
+    ("num8", 0x68),
+    ("num9", 0x69),
+    ("multiply", 0x6A),
+    ("add", 0x6B),
+    ("subtract", 0x6D),
+    ("decimal", 0x6E),
+    ("divide", 0x6F),
+    ("numlock", 0x90),
+    ("scrolllock", 0x91),
+    ("nexttrack", 0xB0),
+    ("prevtrack", 0xB1),
+    ("mediastop", 0xB2),
+    ("playpause", 0xB3),
 ];
 
 const EXTENDED: &[&str] = &[
@@ -99,6 +127,15 @@ const EXTENDED: &[&str] = &[
     "mute",
     "volumedown",
     "volumeup",
+    "insert",
+    "apps",
+    "menu",
+    "divide",
+    "numlock",
+    "nexttrack",
+    "prevtrack",
+    "mediastop",
+    "playpause",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +153,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         return Ok(Vk::Code(*vk));
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
-        && (1..=12).contains(&n)
+        && (1..=24).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
@@ -129,8 +166,9 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
 }
 
 /// The virtual keys of [`EXTENDED`], for messages built from a code.
-pub const EXTENDED_VKS: [u16; 16] = [
-    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF,
+pub const EXTENDED_VKS: [u16; 24] = [
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5, 0xAD, 0xAE, 0xAF, 0x2D, 0x5D, 0x6F,
+    0x90, 0xB0, 0xB1, 0xB2, 0xB3,
 ];
 
 pub fn is_extended(key: &str) -> bool {
@@ -541,6 +579,42 @@ pub fn layout_vk(c: char, scan: i16) -> Result<u16, String> {
     Ok(vk as u16)
 }
 
+/// A key that needs AltGr (Ctrl+Alt, and nothing else) on the target's
+/// layout, `@` on a German keyboard: it goes out as the character itself
+/// (KEYEVENTF_UNICODE), so the plan never presses Ctrl+Alt. None for any
+/// other scan result. Only single-unit characters.
+pub fn altgr_unit(c: char, scan: i16) -> Option<u16> {
+    if scan == -1 {
+        return None;
+    }
+    let shift = ((scan as u16) >> 8) & 0x07;
+    let mut buf = [0u16; 2];
+    let units = c.encode_utf16(&mut buf);
+    (shift == 0x06 && units.len() == 1).then_some(units[0])
+}
+
+/// Drive mode never clicks Freefall's own windows (F25): every point the
+/// pointer presses or scrolls at is checked with `own_at` (the registry in
+/// `own_windows`, through WindowFromPoint). Moving over them is fine.
+/// Checked for the whole batch before anything is sent.
+pub fn refuse_own_windows(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    own_at: &dyn Fn(f64, f64) -> bool,
+) -> Result<(), String> {
+    let mut at = cursor;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => at = (*x, *y),
+            PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } if own_at(at.0, at.1) => {
+                return Err("bad_command: that point is on Freefall's own window".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Planned events to SendInput records. Keys that need the target's layout
 /// are refused here; the real backend resolves them first.
 pub fn records(events: &[PlannedEvent], screen: VirtualScreen) -> Result<Vec<Record>, String> {
@@ -600,7 +674,21 @@ pub fn records_with(
                 let vk = match virtual_key(key)? {
                     Vk::Code(vk) => vk,
                     Vk::NeedsLayout(c) => match layout(c) {
-                        Some(scan) => layout_vk(c, scan)?,
+                        Some(scan) => {
+                            if let Some(unit) = altgr_unit(c, scan) {
+                                let mut flags = KEYEVENTF_UNICODE;
+                                if matches!(e, PlannedEvent::KeyUp { .. }) {
+                                    flags |= KEYEVENTF_KEYUP;
+                                }
+                                out.push(Record::Key {
+                                    vk: 0,
+                                    scan: unit,
+                                    flags,
+                                });
+                                continue;
+                            }
+                            layout_vk(c, scan)?
+                        }
                         None => return Err(format!("key {c:?} needs the target's keyboard layout")),
                     },
                 };
@@ -645,7 +733,13 @@ mod tests {
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f13").is_err());
+        assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
+        assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
+        assert!(virtual_key("f25").is_err());
+        assert_eq!(virtual_key("num7").unwrap(), Vk::Code(0x67));
+        assert_eq!(virtual_key("apps").unwrap(), Vk::Code(0x5D));
+        assert_eq!(virtual_key("playpause").unwrap(), Vk::Code(0xB3));
+        assert!(is_extended("apps") && is_extended("insert") && !is_extended("num7"));
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
         for k in EXTENDED {
@@ -830,6 +924,37 @@ mod tests {
         assert_eq!(layout_vk(';', 0x00BA).unwrap(), 0xBA);
         assert!(layout_vk(':', 0x01BA).is_err());
         assert!(layout_vk('@', 0x0632).is_err(), "AltGr (ctrl+alt) refused");
+        // ... but a key line naming it types the character itself.
+        assert_eq!(altgr_unit('@', 0x0632), Some('@' as u16));
+        assert_eq!(altgr_unit(':', 0x01BA), None, "Shift stays refused");
+        assert_eq!(altgr_unit(';', 0x00BA), None);
+        assert_eq!(altgr_unit('@', -1), None);
+        let screen = [0, 0, 100, 100];
+        let at = |_c: char| Some(0x0632i16);
+        let recs = records_with(
+            &[
+                PlannedEvent::KeyDown { key: "@".into() },
+                PlannedEvent::KeyUp { key: "@".into() },
+            ],
+            screen,
+            &at,
+        )
+        .unwrap();
+        assert_eq!(
+            recs,
+            vec![
+                Record::Key {
+                    vk: 0,
+                    scan: '@' as u16,
+                    flags: KEYEVENTF_UNICODE
+                },
+                Record::Key {
+                    vk: 0,
+                    scan: '@' as u16,
+                    flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                },
+            ]
+        );
         assert!(layout_vk('§', -1).is_err());
         let screen = [0, 0, 1920, 1080];
         let us = |c: char| Some(if c == ';' { 0x00BA } else { 0x01BA });
@@ -1376,6 +1501,12 @@ mod tests {
             ]
         };
         assert!(require_on_target(&click(100.0), (900.0, 0.0), &on, true).is_ok());
+        // Freefall's own windows: pressing there is refused, moving over is not.
+        let own = |x: f64, _y: f64| x >= 500.0;
+        assert!(refuse_own_windows(&click(100.0), (900.0, 0.0), &own).is_ok());
+        assert!(refuse_own_windows(&click(800.0), (100.0, 0.0), &own).is_err());
+        assert!(refuse_own_windows(&[PlannedEvent::Scroll { dx: 0, dy: 1 }], (600.0, 0.0), &own).is_err());
+        assert!(refuse_own_windows(&[PlannedEvent::MouseMove { x: 600.0, y: 0.0 }], (0.0, 0.0), &own).is_ok());
         assert_eq!(
             require_on_target(&click(800.0), (100.0, 0.0), &on, true),
             Err("off_target_window".into())

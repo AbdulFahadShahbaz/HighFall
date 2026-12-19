@@ -7,7 +7,12 @@
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
-//! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! inspect/say/done/note/task ...   (no input: acknowledged as noop)
+//! point X Y ["label"] | point #N ["label"]
+//! circle X Y R | arrow X1 Y1 X2 Y2 | highlight X Y W H | clear   (v1 ink)
+//! box, ellipse, line, stroke, step, label, card, text, pen, marker,
+//! erase, answer ...   (draw lines, `x-draw` in the spec)
+//! copy X Y W H        (the brain's picture of that region to the clipboard)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,11 +20,12 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Drawing (`x-draw` in protocol/freefall-protocol.v1.json, docs/draw.md):
+//! the core only recognises a draw, ink or point line here. The session hands
+//! the whole line to the client's overlay (`backend::Overlay`), which checks
+//! it with the brain's own grammar (`freefall_lines::draw`) and acknowledges
+//! it with `via: overlay`; a client without an overlay acknowledges it as
+//! `noop`. None of them posts input, in any mode.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -86,10 +92,99 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect, point: nothing is posted.
+    /// say, done, note, task, inspect, and `point "instruction"`: nothing is posted.
     NoInput {
         verb: String,
     },
+    /// The four v1 ink lines: circle, arrow, highlight, clear. Shown by an
+    /// overlay; never input.
+    Ink {
+        shape: String,
+    },
+    /// Any other drawing line (`box`, `card`, `answer`, ...), the verb as
+    /// sent (aliases resolved). Shown by an overlay; never input.
+    Draw {
+        verb: String,
+    },
+    /// `point X Y ["label"]` or `point #N ["label"]`: show where. Never input.
+    Point {
+        at: PointAt,
+        label: Option<String>,
+    },
+    /// `copy X Y W H`: the picture the brain cut from that frame region goes
+    /// to the clipboard. Posts no input events, but it changes the clipboard.
+    Copy {
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+    },
+}
+
+/// Where a `point` line points.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointAt {
+    Pixel { x: i64, y: i64 },
+    Element { n: u32 },
+}
+
+/// The drawing shapes of `freefall_lines::draw::SHAPES` (the brain's draw.py),
+/// copied so the core builds without the brain crates; a test keeps them equal.
+pub const DRAW_SHAPES: &[&str] = &[
+    "box",
+    "highlight",
+    "circle",
+    "ellipse",
+    "line",
+    "arrow",
+    "stroke",
+    "step",
+    "label",
+    "card",
+    "text",
+    "pen",
+    "marker",
+    "erase",
+    "answer",
+];
+/// `freefall_lines::draw::DRAW_ALIASES`.
+pub const DRAW_ALIASES: &[(&str, &str)] = &[
+    ("rect", "box"),
+    ("rectangle", "box"),
+    ("oval", "ellipse"),
+    ("polyline", "stroke"),
+    ("highlighter", "marker"),
+    ("badge", "step"),
+    ("eraser", "erase"),
+    ("callout", "card"),
+];
+/// `freefall_lines::draw::ELEMENT_SHAPES`: shapes that take `#N`.
+pub const ELEMENT_SHAPES: &[&str] = &[
+    "box",
+    "highlight",
+    "circle",
+    "ellipse",
+    "arrow",
+    "step",
+    "label",
+    "card",
+    "answer",
+];
+/// The v1 ink lines every overlay-less client acknowledges as noop.
+pub const INK_SHAPES: &[&str] = &["circle", "arrow", "highlight", "clear"];
+
+/// A drawing verb the model writes (`clear` included), as `draw::is_draw_verb`.
+pub fn is_draw_verb(v: &str) -> bool {
+    DRAW_SHAPES.contains(&v) || v == "clear"
+}
+
+/// A drawing verb or its element form (`el_box` ...), as `draw::is_any_draw_verb`.
+pub fn is_any_draw_verb(v: &str) -> bool {
+    is_draw_verb(v) || v.strip_prefix("el_").is_some_and(|s| ELEMENT_SHAPES.contains(&s))
+}
+
+fn draw_alias(v: &str) -> &str {
+    DRAW_ALIASES.iter().find(|(a, _)| *a == v).map_or(v, |(_, b)| b)
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -113,8 +208,23 @@ impl Line {
             _ => None,
         }
     }
+    /// Lines that post input events and go through the mode gate. Draw,
+    /// ink and point lines never do; `copy` posts none either but changes
+    /// the clipboard, so the session gates it on its own (Guide refuses it).
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(
+            self,
+            Line::NoInput { .. }
+                | Line::Wait { .. }
+                | Line::Ink { .. }
+                | Line::Draw { .. }
+                | Line::Point { .. }
+                | Line::Copy { .. }
+        )
+    }
+    /// A line only an overlay shows: draw, ink and point.
+    pub fn is_shown(&self) -> bool {
+        matches!(self, Line::Ink { .. } | Line::Draw { .. } | Line::Point { .. })
     }
 }
 
@@ -255,6 +365,17 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
+    // Drawing lines: the overlay checks their arguments with the brain's grammar.
+    let drawn = draw_alias(verb);
+    if INK_SHAPES.contains(&drawn) {
+        return Ok(Line::Ink { shape: drawn.into() });
+    }
+    if is_any_draw_verb(drawn) {
+        return Ok(Line::Draw { verb: drawn.into() });
+    }
+    if verb == "point" {
+        return point(rest);
+    }
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
@@ -335,10 +456,65 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
+        "copy" => {
+            let (x, y, w, h) = (
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+                int(toks.next())?,
+            );
+            if x < 0 || y < 0 || w <= 0 || h <= 0 {
+                return Err("copy needs X Y W H inside the frame".into());
+            }
+            Line::Copy { x, y, w, h }
+        }
+        "inspect" | "say" | "done" | "note" | "task" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
     })
+}
+
+/// `point X Y ["label"]`, `point #N ["label"]`, or `point "instruction"`
+/// (a note: nothing to show).
+fn point(rest: &str) -> Result<Line, String> {
+    let label = |tail: &str| -> Result<Option<String>, String> {
+        let tail = tail.trim();
+        if tail.is_empty() {
+            return Ok(None);
+        }
+        if !is_quoted(tail) {
+            return Err("point takes an optional quoted label".into());
+        }
+        Ok(Some(unquote(tail)?).filter(|l| !l.trim().is_empty()))
+    };
+    if rest.starts_with('#') {
+        let (n, tail) = element_id(rest)?;
+        return Ok(Line::Point {
+            at: PointAt::Element { n },
+            label: label(tail)?,
+        });
+    }
+    if rest.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        let mut parts = rest.splitn(3, |c: char| c.is_whitespace() || c == ',');
+        let x = int(parts.next())?;
+        let mut tail = parts.next().unwrap_or_default();
+        // `point 10, 20`: the comma leaves an empty token.
+        let mut after = parts.next().unwrap_or_default();
+        if tail.is_empty() {
+            let mut again = after.splitn(2, char::is_whitespace);
+            tail = again.next().unwrap_or_default();
+            after = again.next().unwrap_or_default();
+        }
+        let y = int(Some(tail))?;
+        if x < 0 || y < 0 {
+            return Err("point outside the frame".into());
+        }
+        return Ok(Line::Point {
+            at: PointAt::Pixel { x, y },
+            label: label(after)?,
+        });
+    }
+    Ok(Line::NoInput { verb: "point".into() })
 }
 
 /// `press #N`, `click #N`, `type #N "text"`, `focus #N`.
@@ -404,6 +580,10 @@ mod tests {
         assert_eq!(
             parse(r#"say "This is a dry run.""#).unwrap(),
             Line::NoInput { verb: "say".into() }
+        );
+        assert_eq!(
+            parse(r#"point "the Save button""#).unwrap(),
+            Line::NoInput { verb: "point".into() }
         );
         assert_eq!(parse("drag 1 2 3 4").unwrap().point(), Some((1, 2)));
         assert_eq!(parse("hold Control").unwrap(), Line::Hold { key: "control".into() });
@@ -474,6 +654,93 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+    }
+
+    #[test]
+    fn parses_draw_ink_point_and_copy() {
+        for (line, shape) in [
+            ("circle 10 20 30", "circle"),
+            ("arrow 1 2 3 4", "arrow"),
+            ("highlight 1 2 3 4", "highlight"),
+            ("clear", "clear"),
+            ("circle #3", "circle"),
+        ] {
+            assert_eq!(parse(line).unwrap(), Line::Ink { shape: shape.into() }, "{line}");
+        }
+        for (line, verb) in [
+            (r#"box 1 2 3 4 "Save" @a color=red keep"#, "box"),
+            ("rect 1 2 3 4", "box"),
+            (r#"answer "**hi**""#, "answer"),
+            ("step 2 #4", "step"),
+            ("pen 1 2 3 4", "pen"),
+            ("erase @a", "erase"),
+        ] {
+            let l = parse(line).unwrap();
+            assert_eq!(l, Line::Draw { verb: verb.into() }, "{line}");
+            assert!(!l.posts_input() && l.is_shown());
+        }
+        assert_eq!(
+            parse(r#"point 10 20 "Click here""#).unwrap(),
+            Line::Point {
+                at: PointAt::Pixel { x: 10, y: 20 },
+                label: Some("Click here".into())
+            }
+        );
+        assert_eq!(
+            parse("point 10, 20").unwrap(),
+            Line::Point {
+                at: PointAt::Pixel { x: 10, y: 20 },
+                label: None
+            }
+        );
+        assert_eq!(
+            parse("point #7").unwrap(),
+            Line::Point {
+                at: PointAt::Element { n: 7 },
+                label: None
+            }
+        );
+        assert!(parse("point 10 20 sideways").is_err());
+        let copy = parse("copy 10 20 300 200").unwrap();
+        assert_eq!(
+            copy,
+            Line::Copy {
+                x: 10,
+                y: 20,
+                w: 300,
+                h: 200
+            }
+        );
+        assert!(!copy.posts_input() && !copy.is_shown());
+        assert!(parse("copy 10 20 0 5").is_err());
+        assert!(parse("copy 10 20").is_err());
+    }
+
+    /// The draw verb lists are copies of the brain crate's (the core builds
+    /// without it): the same names, read from its source.
+    #[test]
+    fn draw_verbs_match_the_brain_grammar() {
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../brain/lines/src/draw.rs"))
+            .expect("clients/brain/lines/src/draw.rs");
+        let list = |name: &str| -> Vec<String> {
+            let start = src
+                .find(&format!("pub const {name}: "))
+                .unwrap_or_else(|| panic!("{name} in draw.rs"));
+            let body = &src[start..];
+            let body = &body[body.find("= &[").unwrap() + 4..body.find("];").unwrap()];
+            body.split('"').skip(1).step_by(2).map(str::to_string).collect()
+        };
+        assert_eq!(list("SHAPES"), DRAW_SHAPES);
+        assert_eq!(list("ELEMENT_SHAPES"), ELEMENT_SHAPES);
+        let aliases: Vec<String> = DRAW_ALIASES
+            .iter()
+            .flat_map(|(a, b)| [a.to_string(), b.to_string()])
+            .collect();
+        assert_eq!(list("DRAW_ALIASES"), aliases);
+        for v in ["el_box", "el_answer", "clear", "box"] {
+            assert!(is_any_draw_verb(v), "{v}");
+        }
+        assert!(!is_any_draw_verb("el_line") && !is_any_draw_verb("click"));
     }
 
     #[test]

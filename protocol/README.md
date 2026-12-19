@@ -16,8 +16,12 @@ validates against the schema; binary frames carry media with a 13-byte header
 - `x-media`, `x-modes` (`dry-run` is the default), `x-capabilities`,
   `x-client-errors` and `x-observed-via`: the enumerations clients share.
 - `x-draw`: drawing on screen (shapes, ink, the answer card): the lines, options,
-  limits and user controls. The macOS client implements it; Windows and Linux
-  are marked TODO there and do not send the `draw` capability yet.
+  limits and user controls. The macOS client and the Windows tray app
+  (`freefall-app`) implement it; the headless Windows CLI still acknowledges
+  draw lines as no input, and Linux is marked TODO there. A client sends the
+  `draw` capability only while its overlay is up.
+- `input.audio.end` and `input.text.append` may carry `pointer` (`{x, y}` in
+  global points): where a spoken or typed "click here" lands.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
 on one side and not here fails the tests.

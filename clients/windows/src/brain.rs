@@ -58,6 +58,81 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
     cmd
 }
 
+/// How the tray app starts the brain ([`command_with`]); the CLI keeps
+/// [`command`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BrainOptions {
+    /// `--app-provider SPEC`: the app's model choice.
+    pub app_provider: Option<String>,
+    /// `--stt SPEC`: the speech-to-text the user picked.
+    pub stt: Option<String>,
+    /// `--stt-language CODE`.
+    pub stt_language: Option<String>,
+    /// `--only-named-hosted`: a key in the environment alone never sends
+    /// anything to its company.
+    pub only_named_hosted: bool,
+    /// Variables added to the brain's environment (the vault's keys).
+    pub env: Vec<(String, String)>,
+    /// Inherited variables whose name ends with this (`_API_KEY`) are
+    /// removed first, so only `env` brings keys.
+    pub strip_env_suffix: Option<&'static str>,
+    /// stdout and stderr to pipes (the app writes them to brain.log); else
+    /// they are left alone.
+    pub pipe_output: bool,
+}
+
+/// The variables of `inherited` a brain started with `opts` keeps: those
+/// ending with `strip_env_suffix` (case-insensitive, as Windows names are)
+/// are dropped, then `opts.env` is added. The owner token is set by the
+/// command itself.
+pub fn brain_env(inherited: impl Iterator<Item = (String, String)>, opts: &BrainOptions) -> Vec<(String, String)> {
+    let suffix = opts.strip_env_suffix.map(str::to_ascii_uppercase);
+    let mut out: Vec<(String, String)> = inherited
+        .filter(|(k, _)| suffix.as_deref().is_none_or(|s| !k.to_ascii_uppercase().ends_with(s)))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(owner::TOKEN_ENV))
+        .collect();
+    for (k, v) in &opts.env {
+        out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
+/// The brain command for the tray app: `serve` on `addr` with the app's
+/// options, `FREEFALL_EXIT_WITH_APP` and the owner token as [`command`].
+/// With `strip_env_suffix` the environment is rebuilt from scratch
+/// ([`brain_env`]), so a stripped key cannot slip through.
+pub fn command_with(python: &Path, addr: SocketAddr, token: &str, opts: &BrainOptions) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
+        .arg(addr.ip().to_string())
+        .arg("--port")
+        .arg(addr.port().to_string());
+    if let Some(p) = &opts.app_provider {
+        cmd.arg("--app-provider").arg(p);
+    }
+    if let Some(s) = &opts.stt {
+        cmd.arg("--stt").arg(s);
+    }
+    if let Some(l) = &opts.stt_language {
+        cmd.arg("--stt-language").arg(l);
+    }
+    if opts.only_named_hosted {
+        cmd.arg("--only-named-hosted");
+    }
+    if opts.strip_env_suffix.is_some() {
+        cmd.env_clear();
+        cmd.envs(brain_env(std::env::vars(), opts));
+    } else {
+        cmd.envs(opts.env.iter().cloned());
+    }
+    cmd.env("FREEFALL_EXIT_WITH_APP", "1").env(owner::TOKEN_ENV, token);
+    if opts.pipe_output {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    cmd
+}
+
 /// Whether something accepts connections at `addr`.
 pub fn listening(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -255,6 +330,57 @@ pub fn ensure_with(url: &str, exe: &Path, wait: Duration, launcher: Option<Strin
     }
 }
 
+/// [`ensure_with`] for the tray app: never prints (a windows-subsystem app
+/// has no console), returns its notes instead, and starts the brain with
+/// `opts` ([`command_with`]).
+pub fn ensure_quiet(
+    url: &str,
+    exe: &Path,
+    wait: Duration,
+    launcher: Option<String>,
+    opts: &BrainOptions,
+) -> Result<(Ensured, Vec<String>), String> {
+    let mut notes = Vec::new();
+    let unverified = || Ensured {
+        started: None,
+        url: url.to_string(),
+        owner_token: None,
+    };
+    let addr = freefall_client_core::transport::loopback_addr(url)?;
+    if let Some(token) = launcher
+        && listening(addr)
+    {
+        return Ok((
+            Ensured {
+                owner_token: Some(token),
+                ..unverified()
+            },
+            notes,
+        ));
+    }
+    let Some(python) = bundled_python(exe) else {
+        return Ok((unverified(), notes));
+    };
+    match owner::place(addr, &|a| owner::listener(a, PROBE_WAIT))? {
+        Place::Use(_) => Ok((unverified(), notes)),
+        Place::Start { addr, moved } => {
+            notes.extend(moved);
+            notes.push(format!("Starting the bundled brain on {addr}."));
+            let token = owner::random_hex()?;
+            let started = StartedBrain::start(command_with(&python, addr, &token, opts), addr, wait)?;
+            notes.extend(started.notes());
+            Ok((
+                Ensured {
+                    started: Some(started),
+                    url: owner::url(addr),
+                    owner_token: Some(token),
+                },
+                notes,
+            ))
+        }
+    }
+}
+
 /// The hint added to "cannot reach the brain" when this client did not
 /// start one (no bundled brain next to it, or a brain that stopped).
 pub const START_HINT: &str = "Start the brain first: run freefall-brain.cmd in another terminal and leave it open, \
@@ -433,5 +559,97 @@ mod tests {
             why,
             "the brain exited (exit code 4) during the run. Its output:\nbrain: error: boom"
         );
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn the_app_brain_gets_its_options_and_only_the_vaults_keys() {
+        let opts = BrainOptions {
+            app_provider: Some("openai:gpt-6".into()),
+            stt: Some("whisper-local".into()),
+            stt_language: Some("de".into()),
+            only_named_hosted: true,
+            env: vec![("OPENAI_API_KEY".into(), "from-vault".into())],
+            strip_env_suffix: Some("_API_KEY"),
+            pipe_output: true,
+        };
+        let addr: SocketAddr = "127.0.0.1:8799".parse().unwrap();
+        let cmd = command_with(Path::new("python.exe"), addr, "tok", &opts);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let want = [
+            "-I",
+            "-B",
+            "-m",
+            "freefall.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8799",
+            "--app-provider",
+            "openai:gpt-6",
+            "--stt",
+            "whisper-local",
+            "--stt-language",
+            "de",
+            "--only-named-hosted",
+        ];
+        assert_eq!(args, want);
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let get = |k: &str| envs.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
+        assert_eq!(get("FREEFALL_EXIT_WITH_APP").as_deref(), Some("1"));
+        assert_eq!(get(owner::TOKEN_ENV).as_deref(), Some("tok"));
+        assert_eq!(get("OPENAI_API_KEY").as_deref(), Some("from-vault"));
+
+        let inherited = vec![
+            ("PATH".to_string(), "p".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "shell".to_string()),
+            ("openai_api_key".to_string(), "shell".to_string()),
+            (owner::TOKEN_ENV.to_string(), "old".to_string()),
+        ];
+        let env = brain_env(inherited.into_iter(), &opts);
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_string(), "p".to_string()),
+                ("OPENAI_API_KEY".to_string(), "from-vault".to_string())
+            ]
+        );
+        // Without stripping, the shell's keys stay (the CLI's behaviour).
+        let keep = brain_env(
+            vec![("A_API_KEY".to_string(), "x".to_string())].into_iter(),
+            &BrainOptions::default(),
+        );
+        assert_eq!(keep.len(), 1);
+    }
+
+    #[test]
+    fn ensure_quiet_starts_nothing_outside_an_install() {
+        let exe = std::env::temp_dir()
+            .join("no-install")
+            .join("bin")
+            .join("freefall-app.exe");
+        let (ensured, notes) = ensure_quiet(
+            "ws://127.0.0.1:1/v1/session",
+            &exe,
+            Duration::from_millis(10),
+            None,
+            &BrainOptions::default(),
+        )
+        .unwrap();
+        assert!(ensured.started.is_none() && ensured.owner_token.is_none());
+        assert!(notes.is_empty());
     }
 }

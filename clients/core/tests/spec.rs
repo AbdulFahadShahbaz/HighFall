@@ -99,6 +99,9 @@ fn client_payloads_fit_the_spec() {
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
+            capture: Some(brain::Capture::App),
+            confirmations: Some(false),
+            app_notes: Some(true),
         },
     );
     let platforms: Vec<&str> = s["$defs"]["SessionCreate"]["properties"]["platform"]["enum"]
@@ -160,6 +163,52 @@ fn client_payloads_fit_the_spec() {
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
+            ax_focus: Some(brain::AxFocus {
+                role: "button".into(),
+                title: "OK".into(),
+                context: None,
+                after_cmd: None,
+            }),
+            frames_held: Some("password field".into()),
+            frames_held_since: Some(1.5),
+        },
+    );
+    keys_fit(
+        &s,
+        "InputTextAppend",
+        &InputTextAppend {
+            text: "hi".into(),
+            replay: Some(true),
+            spoken: None,
+            routine_only: None,
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
+        },
+    );
+    keys_fit(
+        &s,
+        "AudioEnd",
+        &AudioEnd {
+            pointer: Some(Point { x: 1.0, y: 2.0 }),
+        },
+    );
+    keys_fit(
+        &s,
+        "LiveStart",
+        &LiveStart {
+            provider: Some("openai".into()),
+            speak: Some(false),
+        },
+    );
+    keys_fit(&s, "MemorySet", &MemorySet { text: "x".into() });
+    keys_fit(&s, "AnswerInsert", &AnswerInsert { text: "x".into() });
+    keys_fit(&s, "TaskAction", &TaskRef::new("3"));
+    keys_fit(
+        &s,
+        "DrawEvent",
+        &DrawEvent {
+            kind: DrawKind::Dismissed,
+            ids: Some(vec!["a".into()]),
+            by: Some(DrawBy::User),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -197,6 +246,7 @@ fn client_payloads_fit_the_spec() {
             query_id: "q".into(),
             app: None,
             elements: els,
+            windows: Some(vec![[0, 0, 10, 10]]),
             frame: Some([10, 10]),
         },
     );
@@ -215,7 +265,13 @@ fn every_brain_example_parses() {
         for kind in def["x-events"].as_array().into_iter().flatten() {
             for example in def["examples"].as_array().into_iter().flatten() {
                 let env = json!({"type": kind, "id": "e", "session": "s", "ts": 1.0, "data": example});
-                BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+                let event = BrainEvent::parse(&env.to_string()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+                // Every brain event of the spec has its own variant: none is
+                // left as Other (proto-decode-all-events).
+                assert!(
+                    !matches!(event, BrainEvent::Other(_)),
+                    "{name} {kind} decoded as {event:?}"
+                );
                 parsed += 1;
             }
         }

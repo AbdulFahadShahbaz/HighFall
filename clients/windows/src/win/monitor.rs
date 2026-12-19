@@ -17,9 +17,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
 };
 
-use crate::hooks::{self, Pumped};
+use crate::hooks::{self, KeyEdge, ModTracker, Pumped};
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
+/// The key-edge observer of [`Monitor::start_with_keys`]. It runs on the
+/// hook thread, so it must only send on a channel (LowLevelHooksTimeout
+/// silently unhooks a slow hook).
+type KeyObserver = Box<dyn Fn(KeyEdge) + Send>;
+static KEYS: OnceLock<Mutex<Option<KeyObserver>>> = OnceLock::new();
+/// The modifiers held, followed on the hook thread.
+static MODS: Mutex<ModTracker> = Mutex::new(ModTracker(0));
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -43,7 +50,12 @@ pub fn user_input_count() -> u64 {
     USER_INPUT.load(Ordering::SeqCst)
 }
 
-fn forward(e: Option<UserEvent>) {
+fn forward(e: Option<UserEvent>, talk_key: bool) {
+    // The talk chord's keys are the user talking, not taking over: neither
+    // counted nor passed to the session.
+    if talk_key {
+        return;
+    }
     if let Some(e) = &e
         && hooks::counts_as_user_input(e)
     {
@@ -61,7 +73,21 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
+        let edge = match MODS.try_lock() {
+            Ok(mut mods) => hooks::key_edge(wparam.0 as u32, k.vkCode, k.flags.0, k.dwExtraInfo, &mut mods),
+            Err(_) => None,
+        };
+        if let (Some(edge), Some(keys)) = (edge, KEYS.get())
+            && let Ok(guard) = keys.try_lock()
+            && let Some(observe) = guard.as_ref()
+        {
+            observe(edge);
+        }
+        let talk_key = hooks::is_talk_key(k.vkCode, hooks::talk_chord());
+        forward(
+            hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
+            talk_key,
+        );
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -71,7 +97,7 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()));
+        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()), false);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -83,6 +109,15 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// [`Monitor::start`], and every key edge to `observer` (the app's push
+    /// to talk). The observer runs on the hook thread: it must only send on
+    /// a channel.
+    pub fn start_with_keys(observer: KeyObserver) -> Result<Monitor, String> {
+        let keys = KEYS.get_or_init(|| Mutex::new(None));
+        *keys.lock().map_err(|_| "monitor: poisoned")? = Some(observer);
+        Monitor::start()
+    }
+
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
         let (tx, rx) = channel();
@@ -154,6 +189,11 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         if let Some(sink) = SINK.get()
             && let Ok(mut g) = sink.lock()
+        {
+            *g = None;
+        }
+        if let Some(keys) = KEYS.get()
+            && let Ok(mut g) = keys.lock()
         {
             *g = None;
         }

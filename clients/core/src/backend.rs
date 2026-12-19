@@ -1,7 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
-use crate::plan::PlannedEvent;
+use crate::plan::{Mapping, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
@@ -14,7 +14,19 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+    /// `[x, y, w, h]` in frame pixels of what changed since the frame sent
+    /// before (a frame gate); None when unknown (the whole frame).
+    pub changed_rect: Option<[f64; 4]>,
 }
+
+/// A `Capture::grab` error starting with this holds the frame back instead
+/// of failing the session: a password field the client cannot hide, say.
+/// The rest of the message is the reason sent as `client.state.frames_held`.
+pub const HELD_PREFIX: &str = "frame held: ";
+
+/// A `Capture::grab` error starting with this means the screen did not
+/// change since the last frame sent (a frame gate): nothing goes out.
+pub const UNCHANGED_PREFIX: &str = "frame unchanged";
 
 pub trait Capture {
     /// Re-read the display layout before bounds are used for a frame
@@ -48,7 +60,28 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// `ax_only` lines (the safety gate's fast path): act through
+    /// accessibility only, never at the element's centre. A refusal is
+    /// `ax_focus_failed`, so the brain checks the line again the normal way.
+    /// Default: `act` (which never uses the pointer), its error renamed.
+    fn act_ax_only(
+        &mut self,
+        target: TargetBinding,
+        element: &AxElement,
+        action: &AxAction,
+    ) -> Result<&'static str, String> {
+        self.act(target, element, action).map_err(|e| {
+            if e.starts_with(AX_FOCUS_FAILED) {
+                e
+            } else {
+                format!("{AX_FOCUS_FAILED}: {e}")
+            }
+        })
+    }
 }
+
+/// The error of an `ax_only` line the element refused.
+pub const AX_FOCUS_FAILED: &str = "ax_focus_failed";
 
 pub trait Input {
     /// `input_backend` in session.create.
@@ -90,3 +123,48 @@ pub struct Backends {
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
 }
+
+/// The client's drawing layer (the Windows app's overlay). The session hands
+/// it every draw, ink and point line, in every mode; it never posts input.
+pub trait Overlay {
+    /// Show one line. `verb` is the line's verb (aliases resolved), `line`
+    /// the whole line as the brain sent it, `mapping` the frame it refers
+    /// to, `element` the `[x, y, w, h]` frame-pixel rect of its `#N` element.
+    /// Returns `observed.via` ("overlay"); an Err is the line's error
+    /// (`draw_limit`, `draw_paused`, `draw_secure_field`, `bad_command: ...`).
+    fn line(
+        &mut self,
+        verb: &str,
+        line: &str,
+        mapping: &Mapping,
+        element: Option<[f64; 4]>,
+        mode: Mode,
+    ) -> Result<&'static str, String>;
+    /// Remove every drawing (a stop, the end of the session).
+    fn clear(&mut self);
+}
+
+/// What `open` reached: `kind` is app, folder, url or draft (`observed.open`),
+/// `opened_app` the app's display name when it came to the front, `via` the
+/// launcher (`observed.via`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenResult {
+    pub kind: &'static str,
+    pub opened_app: Option<String>,
+    pub via: &'static str,
+}
+
+/// Opens an app, folder or link by name (`open "Notepad"`). Errors:
+/// `open_not_found`, `off_target_app`, `open_invalid_url`, ...
+pub trait Opener {
+    fn open(&mut self, name: &str, background: bool) -> Result<OpenResult, String>;
+}
+
+/// Puts a picture on the clipboard (`copy X Y W H`). `png` is checked by the
+/// session (a PNG, at most `MAX_CLIPBOARD_PNG` bytes).
+pub trait Clipboard {
+    fn put_png(&mut self, png: &[u8]) -> Result<(), String>;
+}
+
+/// The largest picture `copy` puts on the clipboard (as the Mac app).
+pub const MAX_CLIPBOARD_PNG: usize = 12 * 1024 * 1024;

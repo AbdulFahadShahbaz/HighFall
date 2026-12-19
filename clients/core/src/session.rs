@@ -5,14 +5,14 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
-use crate::lines::{self, Line};
+use crate::backend::{self, AxAction, Backends, Clipboard, Opener, Overlay};
+use crate::lines::{self, Line, PointAt};
 use crate::media::{self, MediaKind};
 use crate::owner;
 use crate::plan::{self, Mapping};
@@ -36,6 +36,16 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// Capabilities beyond the base ones (`protocol::cap`): `draw` and
+    /// `draw.visible` while an overlay is up, `live`, `voice.out`,
+    /// `routines`. Sent in session.create; never duplicated.
+    pub extra_capabilities: Vec<String>,
+    /// `confirmations` in session.create: Some(false) when the user turned
+    /// off confirmations of risky lines. None: not sent (the brain asks).
+    pub confirmations: Option<bool>,
+    /// `app_notes` in session.create: Some(false) keeps the user's per-app
+    /// notes out of this session. None: not sent.
+    pub app_notes: Option<bool>,
 }
 
 impl ClientConfig {
@@ -48,8 +58,113 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            extra_capabilities: Vec::new(),
+            confirmations: None,
+            app_notes: None,
         }
     }
+}
+
+/// A `confirm.request` waiting for the user (`ConfirmPolicy::Ask`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingConfirm {
+    pub confirm_id: String,
+    pub cmd_id: Option<String>,
+    pub summary: String,
+    /// The brain's countdown, in seconds.
+    pub countdown_s: f64,
+    /// When it is denied unanswered.
+    pub deadline: Instant,
+    /// When it arrived.
+    pub asked: Instant,
+}
+
+/// `task.activate`, `task.dismiss` or `task.finish`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskActionKind {
+    Activate,
+    Dismiss,
+    Finish,
+}
+
+/// Flags of `input.text.append` (`send_input`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct InputFlags {
+    /// A History replay: the task starts with origin model.
+    pub replay: bool,
+    /// The app's on-device transcript of a push to talk the brain could not
+    /// transcribe (`error.speech_fallback`).
+    pub spoken: bool,
+    /// The explicit Run button of a routine.
+    pub routine_only: bool,
+    /// Where the pointer was, in global points.
+    pub pointer: Option<Point>,
+}
+
+/// Longest `memory.set` text, in characters (as the Mac app).
+pub const MEMORY_LIMIT: usize = 2000;
+/// How many command ids the session remembers: a command delivered again
+/// never runs twice (the Mac app's SeenCommands).
+pub const SEEN_COMMANDS: usize = 256;
+
+/// The ids of the commands already taken, bounded, oldest forgotten first.
+#[derive(Debug, Default)]
+struct SeenCommands {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenCommands {
+    /// True the first time an id is seen.
+    fn take(&mut self, id: &str) -> bool {
+        if !self.ids.insert(id.to_string()) {
+            return false;
+        }
+        self.order.push_back(id.to_string());
+        if self.order.len() > SEEN_COMMANDS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.ids.remove(&old);
+        }
+        true
+    }
+    fn reset(&mut self) {
+        self.ids.clear();
+        self.order.clear();
+    }
+}
+
+/// Standard base64 (RFC 4648, padding optional, whitespace skipped): the
+/// `copy` picture. None for anything else.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut acc, mut bits, mut pad) = (0u32, 0u32, 0usize);
+    for b in text.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                continue;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        if pad > 0 {
+            return None; // data after padding
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    (pad <= 2 && bits < 6).then_some(out)
 }
 
 /// `start` with an owner token, when the brain did not prove it holds it.
@@ -81,6 +196,10 @@ fn another_freefall(error: String) -> String {
         error
     }
 }
+
+/// What the client says for a line Guide refuses (as the Mac app).
+pub const GUIDE_REFUSAL: &str = "guide_mode: Guide never acts; point, circle or say instead";
+const PNG_MAGIC: [u8; 4] = [0x89, 0x50, 0x4E, 0x47];
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
@@ -151,6 +270,19 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    overlay: Option<Box<dyn Overlay>>,
+    opener: Option<Box<dyn Opener>>,
+    clipboard: Option<Box<dyn Clipboard>>,
+    /// The confirmation waiting for the user (ConfirmPolicy::Ask).
+    pending: Option<PendingConfirm>,
+    /// The sequence of the microphone's kind-2 frames (wraps).
+    audio_seq: u32,
+    /// The user took over: commands still in flight are dropped until the
+    /// brain says the task paused (as the Mac app).
+    takeover_pending: bool,
+    seen: SeenCommands,
+    /// Why frames are held back, and since when (session clock).
+    frames_held: Option<(String, f64)>,
 }
 
 impl<T: Transport> Client<T> {
@@ -180,7 +312,41 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            overlay: None,
+            opener: None,
+            clipboard: None,
+            pending: None,
+            audio_seq: 0,
+            takeover_pending: false,
+            seen: SeenCommands::default(),
+            frames_held: None,
         }
+    }
+
+    /// The drawing layer: draw, ink and point lines are shown there and
+    /// acknowledged `via: overlay`. Without one they are acknowledged as noop.
+    pub fn set_overlay(&mut self, overlay: Box<dyn Overlay>) {
+        self.overlay = Some(overlay);
+    }
+
+    /// Remove the drawing layer (the user turned drawing off). Its lines are
+    /// acknowledged as noop again.
+    pub fn take_overlay(&mut self) -> Option<Box<dyn Overlay>> {
+        self.overlay.take()
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// The launcher for `open "App or folder"`. Without one, acting refuses it.
+    pub fn set_opener(&mut self, opener: Box<dyn Opener>) {
+        self.opener = Some(opener);
+    }
+
+    /// The clipboard for `copy X Y W H`. Without one, acting refuses it.
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = Some(clipboard);
     }
 
     pub fn now(&self) -> f64 {
@@ -215,6 +381,15 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        for extra in &self.cfg.extra_capabilities {
+            if !capabilities.contains(extra) {
+                capabilities.push(extra.clone());
+            }
+        }
+        let capture = Some(match self.cfg.scope {
+            CaptureScope::Private { .. } => brain::Capture::App,
+            CaptureScope::FullScreen { .. } => brain::Capture::Screen,
+        });
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -239,6 +414,9 @@ impl<T: Transport> Client<T> {
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
+            capture,
+            confirmations: self.cfg.confirmations,
+            app_notes: self.cfg.app_notes,
         };
         let mut expected = None;
         if let Some(token) = &self.cfg.owner_token {
@@ -286,7 +464,182 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
-        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+        self.send_input(text, InputFlags::default())
+    }
+
+    /// `input.text.append` with its flags. `replay`, `spoken` and
+    /// `routine_only` exclude each other.
+    pub fn send_input(&mut self, text: &str, flags: InputFlags) -> Result<(), String> {
+        if [flags.replay, flags.spoken, flags.routine_only]
+            .iter()
+            .filter(|f| **f)
+            .count()
+            > 1
+        {
+            return Err("replay, spoken and routine_only never go together".into());
+        }
+        let data = InputTextAppend {
+            text: text.to_string(),
+            replay: flags.replay.then_some(true),
+            spoken: flags.spoken.then_some(true),
+            routine_only: flags.routine_only.then_some(true),
+            pointer: flags.pointer,
+        };
+        self.send(ev::INPUT_TEXT_APPEND, &data)
+    }
+
+    /// One chunk of microphone audio (PCM16 24 kHz mono) as a kind-2 media
+    /// frame with its own wrapping sequence.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// `input.audio.end`: the push to talk is over.
+    pub fn audio_end(&mut self, pointer: Option<Point>) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &AudioEnd { pointer })
+    }
+
+    pub fn live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let data = LiveStart {
+            provider: provider.map(str::to_string),
+            speak: Some(speak),
+        };
+        self.send(ev::LIVE_START, &data)
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// `memory.set`, cut to `MEMORY_LIMIT` characters.
+    pub fn set_memory(&mut self, text: &str) -> Result<(), String> {
+        let text: String = text.chars().take(MEMORY_LIMIT).collect();
+        self.send(ev::MEMORY_SET, &MemorySet { text })
+    }
+
+    /// `answer.insert`: the brain types the answer into the app in front.
+    pub fn insert_answer(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::ANSWER_INSERT, &AnswerInsert { text: text.to_string() })
+    }
+
+    pub fn task_action(&mut self, kind: TaskActionKind, task_id: &str) -> Result<(), String> {
+        let name = match kind {
+            TaskActionKind::Activate => ev::TASK_ACTIVATE,
+            TaskActionKind::Dismiss => ev::TASK_DISMISS,
+            TaskActionKind::Finish => ev::TASK_FINISH,
+        };
+        self.send(name, &TaskRef::new(task_id))
+    }
+
+    /// `draw.event`: what the user or the client did to the drawings.
+    pub fn draw_event(&mut self, event: &DrawEvent) -> Result<(), String> {
+        self.send(ev::DRAW_EVENT, event)
+    }
+
+    /// `client.state` as the caller built it, with the session's own rules:
+    /// `frontmost_app` only ever names the target, `drive_consent` is the
+    /// session's in Drive, and frames held back are reported.
+    pub fn send_client_state(&mut self, mut state: ClientState) -> Result<(), String> {
+        let target = match &self.cfg.scope {
+            CaptureScope::Private { name, .. } => Some(name.as_str()),
+            CaptureScope::FullScreen { .. } => None,
+        };
+        if target.is_none() || state.frontmost_app.as_deref() != target {
+            state.frontmost_app = None;
+        }
+        state.drive_consent = (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent);
+        if state.frames_held.is_none()
+            && let Some((why, since)) = &self.frames_held
+        {
+            state.frames_held = Some(why.clone());
+            state.frames_held_since = Some(*since);
+        }
+        self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Why frames are held back (`backend::HELD_PREFIX`) and since when.
+    pub fn frames_held(&self) -> Option<(&str, f64)> {
+        self.frames_held.as_ref().map(|(w, t)| (w.as_str(), *t))
+    }
+
+    /// Frame pixels of frame `frame_seq` to global points (the safety
+    /// preview's target). None for a frame no longer kept or a point outside.
+    pub fn to_global(&self, frame_seq: u32, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (_, m) = self.frames.iter().find(|(s, _)| *s == frame_seq)?;
+        let [w, h] = m.frame;
+        if !(x.is_finite() && y.is_finite()) || x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
+            return None;
+        }
+        let sx = m.region[2] / w as f64;
+        let sy = m.region[3] / h as f64;
+        Some((m.region[0] + (x + 0.5) * sx, m.region[1] + (y + 0.5) * sy))
+    }
+
+    /// The mapping of the newest frame sent.
+    pub fn latest_mapping(&self) -> Option<Mapping> {
+        self.frames.back().map(|(_, m)| *m)
+    }
+
+    /// The confirmation waiting for the user, if any (ConfirmPolicy::Ask).
+    pub fn pending_confirm(&self) -> Option<&PendingConfirm> {
+        self.pending.as_ref()
+    }
+
+    /// The user's answer to the waiting confirmation. After a stop the
+    /// answer is always no.
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        match &self.pending {
+            Some(p) if p.confirm_id == confirm_id => {}
+            _ => return Err(format!("no confirmation {confirm_id} is waiting")),
+        }
+        self.pending = None;
+        let approved = approved && !self.stopped;
+        self.log.push(format!("confirm {confirm_id}: {approved} (user)"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved,
+            },
+        )
+    }
+
+    /// Deny the waiting confirmation, if any (deadline, stop, task over).
+    fn deny_pending(&mut self, why: &str) -> Result<(), String> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        self.log.push(format!("confirm {}: denied ({why})", p.confirm_id));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: p.confirm_id,
+                approved: false,
+            },
+        )
+    }
+
+    /// The user's Stop (the app's button, its stop shortcut, a talk press
+    /// while a task runs): what Esc twice does. Lets go of what the agent
+    /// holds, drops queued commands, NACKs with scope escape and denies a
+    /// waiting confirmation. The session stays stopped until `resume`.
+    pub fn user_stop(&mut self) -> Result<(), String> {
+        self.arbiter.kill.trigger("stopped by the user");
+        self.stop_all(NackScope::Escape)
+    }
+
+    /// Clear a stop: the next task may act again (the user sent new text).
+    pub fn resume(&mut self) {
+        self.stopped = false;
+        self.takeover_pending = false;
+        self.arbiter.kill.reset();
+    }
+
+    /// Whether commands in flight are being dropped after a takeover.
+    pub fn takeover_pending(&self) -> bool {
+        self.takeover_pending
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -311,7 +664,20 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let frame = match self.b.capture.grab(display, &plan) {
+            Ok(f) => f,
+            Err(e) if e.starts_with(backend::UNCHANGED_PREFIX) => return Ok(false),
+            Err(e) if e.starts_with(backend::HELD_PREFIX) => {
+                let why = e[backend::HELD_PREFIX.len()..].to_string();
+                if self.frames_held.as_ref().map(|(w, _)| w) != Some(&why) {
+                    self.log.push(format!("frames held: {why}"));
+                    self.frames_held = Some((why, captured));
+                }
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        self.frames_held = None;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -329,7 +695,7 @@ impl<T: Transport> Client<T> {
             height: frame.height,
             display,
             scale: frame.width as f64 / plan.region[2],
-            changed_rect: None,
+            changed_rect: frame.changed_rect.map(|r| r.iter().map(|v| v.round() as i64).collect()),
             region: private.then_some(plan.region),
             windows: plan.windows,
             captured: Some(captured),
@@ -394,11 +760,18 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        // A confirmation nobody answered in time is denied.
+        if self.pending.as_ref().is_some_and(|p| Instant::now() >= p.deadline) {
+            self.deny_pending("no answer in time")?;
+        }
+        let mut timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        if let Some(p) = &self.pending {
+            timeout = timeout.min(left(p.deadline));
+        }
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(b)) => return Ok(self.binary(&b)),
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -407,9 +780,29 @@ impl<T: Transport> Client<T> {
         Ok(Some(event))
     }
 
+    /// A binary frame from the brain: agent voice (kind 3) only. Screen
+    /// and microphone frames go the other way and are dropped.
+    fn binary(&mut self, bytes: &[u8]) -> Option<BrainEvent> {
+        match media::decode(bytes) {
+            Ok((MediaKind::VoiceOut, _, _, pcm)) => Some(BrainEvent::VoiceOut(pcm.to_vec())),
+            Ok((kind, _, _, _)) => {
+                self.log.push(format!("dropped a {kind:?} media frame from the brain"));
+                None
+            }
+            Err(e) => {
+                self.log.push(format!("dropped a media frame: {e}"));
+                None
+            }
+        }
+    }
+
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                // A new session numbers its commands from 1 again.
+                self.seen.reset();
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -417,14 +810,47 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.takeover_pending = false;
+                    self.deny_pending("the task ended")?;
                 }
                 self.labels.push(l.label.clone());
             }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                self.queue.extend(c.cmds.iter().cloned());
+                if self.takeover_pending {
+                    // Sent before the brain heard of the takeover: never run.
+                    self.log
+                        .push(format!("dropped {} commands after a takeover", c.cmds.len()));
+                    return Ok(());
+                }
+                for cmd in &c.cmds {
+                    if self.seen.take(&cmd.cmd_id) {
+                        self.queue.push_back(cmd.clone());
+                    } else {
+                        // The brain already has (or will get) the first run's result.
+                        self.log.push(format!("cmd {}: delivered again, not run", cmd.cmd_id));
+                    }
+                }
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                // One at a time: a newer request replaces (and denies) the older.
+                self.deny_pending("replaced by a newer confirmation")?;
+                let now = Instant::now();
+                let secs = if r.countdown_s.is_finite() {
+                    r.countdown_s.clamp(0.0, 600.0)
+                } else {
+                    0.0
+                };
+                self.pending = Some(PendingConfirm {
+                    confirm_id: r.confirm_id.clone(),
+                    cmd_id: r.cmd_id.clone(),
+                    summary: r.summary.clone(),
+                    countdown_s: secs,
+                    deadline: now + Duration::from_secs_f64(secs),
+                    asked: now,
+                });
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -456,11 +882,22 @@ impl<T: Transport> Client<T> {
                         query_id: q.query_id.clone(),
                         app,
                         elements,
+                        windows: None,
                         frame,
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            // Feedback for the app (the host maps them); the session acts on none.
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::SafetyStarted(_)
+            | BrainEvent::SafetyFinished(_)
+            | BrainEvent::InkDraw(_)
+            | BrainEvent::ClockReport(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::VoiceOut(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -525,13 +962,19 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if line.is_shown() {
+            return self.show(c, &line);
+        }
+        if let Line::Copy { .. } = line {
+            return self.copy(c);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
-            return self.run_element(c, &line);
+            return self.run_element(c, &line, c.ax_only == Some(true));
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -630,9 +1073,10 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; acting goes
+    /// through the client's launcher (`set_opener`), and a client without
+    /// one says so instead of acknowledging it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -642,10 +1086,105 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let background = self.cfg.mode == Mode::Background;
+        let Some(opener) = self.opener.as_mut() else {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        };
+        let r = opener.open(name, background)?;
+        let mut observed = json!({ "via": r.via, "open": r.kind });
+        if let Some(app) = r.opened_app {
+            observed["opened_app"] = json!(app);
+        }
+        Ok(observed)
     }
 
-    fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+    /// A draw, ink or point line: shown by the overlay in every mode (Guide
+    /// included), acknowledged as noop without one. Never input.
+    fn show(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+        if let Some(m) = c.mode
+            && m != self.cfg.mode
+        {
+            return Err(format!(
+                "bad_command: mode {} in a {} session",
+                m.as_str(),
+                self.cfg.mode.as_str()
+            ));
+        }
+        if self.overlay.is_none() {
+            return Ok(json!({ "via": "noop" }));
+        }
+        let verb = match line {
+            Line::Ink { shape } => shape.clone(),
+            Line::Draw { verb } => verb.clone(),
+            _ => "point".to_string(),
+        };
+        if verb == "clear" {
+            if let Some(o) = self.overlay.as_mut() {
+                o.clear();
+            }
+            return Ok(json!({ "via": "overlay" }));
+        }
+        let mapping = c
+            .frame_seq
+            .or(c.seq)
+            .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m))
+            .or_else(|| self.frames.back().map(|(_, m)| *m))
+            .ok_or("no_frame_mapping")?;
+        let n = match line {
+            Line::Point {
+                at: PointAt::Element { n },
+                ..
+            } => Some(*n),
+            _ => c.element.as_ref().map(|r| r.n),
+        };
+        let element = match (n, &c.element) {
+            (Some(n), Some(r)) => {
+                let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+                let el = table.iter().find(|e| e.n == Some(n)).ok_or("stale_target")?;
+                Some([el.x as f64, el.y as f64, el.w as f64, el.h as f64])
+            }
+            (Some(_), None) => return Err("bad_command: element line without a table".into()),
+            _ => None,
+        };
+        let mode = self.cfg.mode;
+        let overlay = self.overlay.as_mut().ok_or("no overlay")?;
+        let via = overlay.line(&verb, &c.line, &mapping, element, mode)?;
+        Ok(json!({ "via": via }))
+    }
+
+    /// `copy X Y W H`: the picture the brain sent goes to the clipboard.
+    /// Guide refuses it; dry-run only reports it (as the Mac app).
+    fn copy(&mut self, c: &WireCommand) -> Result<Value, String> {
+        if let Some(m) = c.mode
+            && m != self.cfg.mode
+        {
+            return Err(format!(
+                "bad_command: mode {} in a {} session",
+                m.as_str(),
+                self.cfg.mode.as_str()
+            ));
+        }
+        if self.cfg.mode == Mode::Guide {
+            return Err(GUIDE_REFUSAL.into());
+        }
+        let png = c
+            .image
+            .as_ref()
+            .and_then(|i| base64_decode(&i.png))
+            .filter(|p| !p.is_empty() && p.len() <= backend::MAX_CLIPBOARD_PNG && p.starts_with(&PNG_MAGIC))
+            .ok_or("bad_command: copy came without a picture")?;
+        if self.cfg.mode == Mode::DryRun {
+            return Ok(json!({ "via": "dry-run", "copied": "picture" }));
+        }
+        let clipboard = self
+            .clipboard
+            .as_mut()
+            .ok_or("bad_command: this client cannot copy pictures yet")?;
+        clipboard.put_png(&png).map_err(|e| format!("copy_failed: {e}"))?;
+        Ok(json!({ "via": "clipboard", "copied": "picture" }))
+    }
+
+    fn run_element(&mut self, c: &WireCommand, line: &Line, ax_only: bool) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -712,7 +1251,11 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        let via = self.b.ax.act(target, &current, &action)?;
+        let via = if ax_only {
+            self.b.ax.act_ax_only(target, &current, &action)?
+        } else {
+            self.b.ax.act(target, &current, &action)?
+        };
         Ok(json!({ "via": via, "element": read_back }))
     }
 
@@ -730,11 +1273,24 @@ impl<T: Transport> Client<T> {
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
-            }
+            Decision::KillAll => NackScope::Escape,
         };
+        self.stop_all(scope)?;
+        Ok(d)
+    }
+
+    /// A takeover (user-input) or a stop (escape): let go, drop the queue,
+    /// NACK what was in flight. A stop also denies a waiting confirmation
+    /// and stops the session until `resume`.
+    fn stop_all(&mut self, scope: NackScope) -> Result<(), String> {
+        match scope {
+            NackScope::Escape => {
+                self.stopped = true;
+                self.deny_pending("stopped by the user")?;
+            }
+            NackScope::UserInput => self.takeover_pending = true,
+            NackScope::Permission => {}
+        }
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -752,8 +1308,7 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the
@@ -769,6 +1324,9 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
+            frames_held: self.frames_held.as_ref().map(|(w, _)| w.clone()),
+            frames_held_since: self.frames_held.as_ref().map(|(_, t)| *t),
         };
         self.send(ev::CLIENT_STATE, &state)
     }

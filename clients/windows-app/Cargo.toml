@@ -1,0 +1,43 @@
+[package]
+name = "freefall-app"
+description = "Freefall tray app for Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[lib]
+name = "freefall_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "freefall-app"
+path = "src/main.rs"
+
+[features]
+# The brain's draw grammar (freefall-lines) for the overlay's DrawGate (P5).
+# On by default; `--no-default-features` builds without it where its
+# regex crates are not available.
+default = ["draw-lines"]
+draw-lines = ["dep:freefall-lines"]
+
+[dependencies]
+freefall-client-core.workspace = true
+freefall-protocol.workspace = true
+freefall-windows.workspace = true
+freefall-lines = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+
+# Same pin and projection as freefall-windows; add features here as the
+# packages need them (no new crate).
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -3,10 +3,13 @@
 
 pub mod ax;
 pub mod capture;
+pub mod clipboard_image;
 pub mod input;
 pub mod jpeg;
+pub mod launch;
 pub mod monitor;
 pub mod probe;
+pub mod secure_scan;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
@@ -34,8 +37,11 @@ pub fn init() -> Result<(), String> {
 /// window whose executable is NAME.exe (a Store app's through its frame).
 /// When none matches, the error lists the windows that were considered.
 pub fn find_target(name: &str) -> Result<TargetBinding, String> {
+    // Never this process: Freefall's own windows are not an app to share.
+    let own = crate::own_windows::own_pid();
+    let raws: Vec<winlist::RawWindow> = probe::raw_windows().into_iter().filter(|w| w.pid != own).collect();
     winlist::find_target_in(
-        &probe::raw_windows(),
+        &raws,
         name,
         &probe::memo_start_time(),
         &probe::image_path,
