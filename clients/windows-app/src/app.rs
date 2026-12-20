@@ -124,6 +124,18 @@ pub fn features(overlay_up: bool, voice_out: bool) -> Features {
     }
 }
 
+/// What a change in the speaker's health does to voice.out, which is in
+/// session.create: None, nothing now (no change, or a task, a question,
+/// the microphone or Live is under way: looked at again later);
+/// Some(reconnect) to record `works`, reopening an open session so the
+/// brain learns it.
+pub fn voice_out_update(advertised: bool, works: bool, session_open: bool, busy: bool) -> Option<bool> {
+    if advertised == works || (session_open && busy) {
+        return None;
+    }
+    Some(session_open)
+}
+
 /// session.create for these settings, on the brain at `url`. None when
 /// there is nothing to share yet (Private mode without an app).
 pub fn session_spec(
@@ -996,5 +1008,18 @@ mod tests {
         assert!(token.is_some());
         assert!(starts.lock().unwrap()[0].contains(&"--app-provider".to_string()));
         svc.shutdown();
+    }
+
+    #[test]
+    fn voice_out_follows_the_speaker_when_nothing_is_under_way() {
+        assert_eq!(voice_out_update(true, true, true, false), None);
+        assert_eq!(voice_out_update(true, false, true, false), Some(true), "reconnect");
+        assert_eq!(voice_out_update(true, false, true, true), None, "not during a task");
+        assert_eq!(
+            voice_out_update(true, false, false, true),
+            Some(false),
+            "no session: just record"
+        );
+        assert_eq!(voice_out_update(false, true, false, false), Some(false));
     }
 }

@@ -666,6 +666,7 @@ impl App {
         if speech {
             let engine = speech_engine(new, self.vault.as_ref(), self.voice_sink(), self.voice_gen());
             self.voice.set_speech_engine(engine);
+            self.refresh_voice_out();
         }
         self.voice.set_device(new.companion.microphone_id.clone());
         self.voice.set_language(&new.voice_language);
@@ -896,6 +897,7 @@ impl App {
     /// health for voice.out.
     fn on_slow_tick(&mut self) {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
+        self.refresh_voice_out();
         if (self.tray.is_none() || self.tray_lost) && self.slow_ticks % 5 == 0 {
             self.ensure_tray();
         }
@@ -913,6 +915,21 @@ impl App {
         if let Some(o) = self.overlay.as_mut() {
             for e in o.take_errors() {
                 let _ = e; // drawing errors go to the brain as acks
+            }
+        }
+    }
+
+    /// voice.out is advertised only while the speaker works (an output
+    /// device that went away for good stops it); a change reopens the
+    /// session when nothing is under way.
+    fn refresh_voice_out(&mut self) {
+        let works = self.voice.sink().lock().map(|s| s.works()).unwrap_or(false);
+        let busy =
+            self.model.task_running() || self.model.confirm.is_some() || self.voice.listening() || self.voice.live_on();
+        if let Some(reconnect) = app::voice_out_update(self.voice_out, works, self.session.is_some(), busy) {
+            self.voice_out = works;
+            if reconnect {
+                self.connect();
             }
         }
     }

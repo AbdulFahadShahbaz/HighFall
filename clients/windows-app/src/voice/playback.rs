@@ -20,6 +20,10 @@ pub trait PcmSink: Send {
     fn queued_ms(&self) -> u64 {
         0
     }
+    /// The audio reaches a speaker (voice.out may be advertised).
+    fn works(&self) -> bool {
+        true
+    }
 }
 
 pub type SharedSink = Arc<Mutex<dyn PcmSink>>;
@@ -79,6 +83,11 @@ impl Default for PcmRing {
 }
 
 impl PcmSink for PcmRing {
+    /// A ring alone (no output device) plays nothing.
+    fn works(&self) -> bool {
+        false
+    }
+
     fn queued_ms(&self) -> u64 {
         self.buf.len() as u64 * 1000 / 24_000
     }
@@ -201,6 +210,9 @@ impl PcmSink for Player {
     }
     fn queued_ms(&self) -> u64 {
         self.shared.ring.lock().map(|r| r.queued_ms()).unwrap_or(0)
+    }
+    fn works(&self) -> bool {
+        Player::works(self)
     }
 }
 
