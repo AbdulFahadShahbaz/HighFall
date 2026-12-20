@@ -1851,8 +1851,10 @@ fn run_later(l: Later) {
                 UpdateAct::AskRestart(o) => (system::updates::restart_question(o), true),
                 _ => return,
             };
-            // Later (No) is the default answer.
-            let yes = pages::win::confirm_box(hwnd, "Freefall update", &format!("{}\n\n{}", question.0, question.1));
+            // Later (No) is the default answer. Owned by Settings when it
+            // is open (the question may come from its button).
+            let owner = pages::settings_window::open_hwnd().or(hwnd);
+            let yes = pages::win::confirm_box(owner, "Freefall update", &format!("{}\n\n{}", question.0, question.1));
             with_app(|a| {
                 let next = if restart {
                     a.updates.answer_restart(yes)

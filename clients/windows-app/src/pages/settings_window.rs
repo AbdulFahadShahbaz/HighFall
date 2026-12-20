@@ -437,6 +437,11 @@ impl Page for Settings {
     }
 }
 
+/// The open Settings window, if any.
+pub fn open_hwnd() -> Option<HWND> {
+    OPEN.with(|o| w::live(o.get()))
+}
+
 /// Opens Settings on `pane` (or brings it forward and switches pane).
 pub fn open_settings(parent: Option<HWND>, pane: Pane, host: Rc<dyn PagesHost>) -> Result<(), String> {
     if let Some(h) = OPEN.with(|o| w::live(o.get())) {

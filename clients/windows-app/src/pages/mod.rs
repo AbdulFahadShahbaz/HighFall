@@ -639,6 +639,7 @@ pub(crate) mod win {
     }
 
     /// A Yes/No question whose default is No.
+    /// A Yes/No question (No is the default), on top of other windows.
     pub fn confirm_box(parent: Option<HWND>, title: &str, text: &str) -> bool {
         let (t, c) = (wide(text), wide(title));
         let r = unsafe {
@@ -646,7 +647,9 @@ pub(crate) mod win {
                 parent,
                 PCWSTR(t.as_ptr()),
                 PCWSTR(c.as_ptr()),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                // On top and in front: a question raised when a download
+                // ends may come while the user works in another app.
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
             )
         };
         r == IDYES

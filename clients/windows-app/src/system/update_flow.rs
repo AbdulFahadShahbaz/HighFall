@@ -46,6 +46,9 @@ pub struct UpdateFlow {
     trigger: Trigger,
     /// The offer being installed (Phase::Installing carries none).
     installing: Option<Offer>,
+    /// A question (Download? / Restart and install?) is on screen: a
+    /// click does not open a second one.
+    asking: bool,
 }
 
 impl Default for UpdateFlow {
@@ -54,6 +57,7 @@ impl Default for UpdateFlow {
             phase: Phase::Idle,
             trigger: Trigger::User,
             installing: None,
+            asking: false,
         }
     }
 }
@@ -67,21 +71,42 @@ impl UpdateFlow {
         &self.phase
     }
 
-    /// The tray item's title and whether it can be clicked.
+    /// The tray item's title and whether it can be clicked (not while its
+    /// question is on screen).
     pub fn menu(&self) -> (String, bool) {
-        (menu_title(&self.phase), menu_enabled(&self.phase))
+        (menu_title(&self.phase), menu_enabled(&self.phase) && !self.asking)
+    }
+
+    /// A question is on screen.
+    pub fn asking(&self) -> bool {
+        self.asking
+    }
+
+    /// `act` asks a question: no second one until it is answered.
+    fn ask(&mut self, act: UpdateAct) -> UpdateAct {
+        self.asking = true;
+        act
     }
 
     /// The tray item (or Settings > Check for updates) was clicked.
     pub fn clicked(&mut self) -> UpdateAct {
+        if self.asking {
+            return UpdateAct::None;
+        }
         match &self.phase {
             Phase::Idle => {
                 self.phase = Phase::Checking;
                 self.trigger = Trigger::User;
                 UpdateAct::Check
             }
-            Phase::Available(o) => UpdateAct::AskDownload(o.clone()),
-            Phase::Ready(o) => UpdateAct::AskRestart(o.clone()),
+            Phase::Available(o) => {
+                let o = o.clone();
+                self.ask(UpdateAct::AskDownload(o))
+            }
+            Phase::Ready(o) => {
+                let o = o.clone();
+                self.ask(UpdateAct::AskRestart(o))
+            }
             Phase::Checking | Phase::Downloading(..) | Phase::Installing => UpdateAct::None,
         }
     }
@@ -106,11 +131,11 @@ impl UpdateFlow {
         match (what, info) {
             (super::updates::Next::AskToDownload, UpdateInfo::Available(o)) => {
                 self.phase = Phase::Available(o.clone());
-                UpdateAct::AskDownload(o)
+                self.ask(UpdateAct::AskDownload(o))
             }
             (super::updates::Next::AskToDownload, UpdateInfo::Downloaded(o)) => {
                 self.phase = Phase::Ready(o.clone());
-                UpdateAct::AskRestart(o)
+                self.ask(UpdateAct::AskRestart(o))
             }
             (super::updates::Next::NotifyOnly, UpdateInfo::Available(o)) => {
                 let line = format!(
@@ -133,6 +158,7 @@ impl UpdateFlow {
 
     /// The answer to "Download?" (No: Later; the item keeps the offer).
     pub fn answer_download(&mut self, yes: bool) -> UpdateAct {
+        self.asking = false;
         match &self.phase {
             Phase::Available(o) if yes => {
                 let o = o.clone();
@@ -165,7 +191,7 @@ impl UpdateFlow {
         match info {
             UpdateInfo::Downloaded(o) => {
                 self.phase = Phase::Ready(o.clone());
-                UpdateAct::AskRestart(o)
+                self.ask(UpdateAct::AskRestart(o))
             }
             UpdateInfo::Failed { message, .. } | UpdateInfo::NoKey { message, .. } => {
                 self.phase = Phase::Available(offer);
@@ -185,6 +211,7 @@ impl UpdateFlow {
     /// The answer to "Restart and install?" (No: Later; the item then says
     /// "Restart to Install").
     pub fn answer_restart(&mut self, yes: bool) -> UpdateAct {
+        self.asking = false;
         match &self.phase {
             Phase::Ready(o) if yes => {
                 let o = o.clone();
@@ -370,5 +397,32 @@ mod tests {
         assert_eq!(r.unwrap().version, "0.4.0");
         assert_eq!(scheduled.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_on_screen_is_not_asked_twice() {
+        let mut f = UpdateFlow::new();
+        let o = offer(None);
+        assert_eq!(f.clicked(), UpdateAct::Check);
+        assert_eq!(
+            f.checked(UpdateInfo::Available(o.clone())),
+            UpdateAct::AskDownload(o.clone())
+        );
+        assert!(f.asking());
+        assert_eq!(f.clicked(), UpdateAct::None, "Check for updates again: no second box");
+        assert!(!f.menu().1, "the tray item waits for the answer");
+        assert_eq!(f.answer_download(true), UpdateAct::Download(o.clone()));
+        assert!(!f.asking());
+        let downloaded = offer(Some("C:/u/Freefall-0.4.0.msi"));
+        assert_eq!(
+            f.downloaded(UpdateInfo::Downloaded(downloaded.clone())),
+            UpdateAct::AskRestart(downloaded.clone())
+        );
+        assert_eq!(f.clicked(), UpdateAct::None);
+        assert_eq!(f.answer_restart(false), UpdateAct::None, "Later");
+        assert!(f.menu().1);
+        assert_eq!(f.clicked(), UpdateAct::AskRestart(downloaded.clone()));
+        assert_eq!(f.clicked(), UpdateAct::None);
+        assert_eq!(f.answer_restart(true), UpdateAct::Install(downloaded));
     }
 }
