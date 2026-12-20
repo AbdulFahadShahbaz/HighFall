@@ -1,21 +1,20 @@
-//! The app's shared state, built once in `run` and handed to the packages.
-//! Phase A holds the arguments and the settings (defaults); phase B (P0)
-//! adds the vault, host, brain, model, overlay and voice handles once their
-//! packages exist.
+//! The app's start-up state: the arguments and where the app keeps its
+//! files. The running app's handles (vault, host, brain, model, overlay,
+//! voice) are owned by the UI thread in `win_app`.
 
 use crate::AppArgs;
-use crate::contracts::AppSettings;
+use crate::store::{self, Paths};
 
 pub struct AppContext {
     pub args: AppArgs,
-    pub settings: AppSettings,
+    pub paths: Paths,
 }
 
 impl AppContext {
     pub fn new(args: AppArgs) -> Self {
         AppContext {
             args,
-            settings: AppSettings::default(),
+            paths: store::paths(),
         }
     }
 }

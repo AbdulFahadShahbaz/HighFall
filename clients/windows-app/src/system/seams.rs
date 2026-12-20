@@ -87,6 +87,11 @@ impl<P: SecureProbe, C: Clock> MaskFilter<P, C> {
 /// Which top-level windows the background scan walks: on screen, over the
 /// region, not the shell and not Freefall's own; topmost first, at most
 /// `max`.
+/// Two rects (x, y, w, h) share any area.
+pub fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
 pub fn scan_targets(raws: &[RawWindow], region: [f64; 4], own_pid: u32, max: usize) -> Vec<isize> {
     raws.iter()
         .filter(|w| w.on_screen() && w.pid != own_pid && !winlist::is_shell_window(&w.class))
@@ -240,6 +245,33 @@ mod win {
         Ok(Box::new(move |img, region| m.filter(img, region)))
     }
 
+    /// The draw gate's password-field check (DrawGate::with_secure_check):
+    /// true when a password field lies under the rect (global pixels, x y w
+    /// h). Runs on the session worker; the scanner is made there, once. A
+    /// scanner that cannot start refuses every drawing (fails closed).
+    pub fn secure_check() -> Box<dyn Fn([f64; 4]) -> bool + Send> {
+        Box::new(|rect| {
+            thread_local! {
+                static SCAN: std::cell::RefCell<Option<Result<SecureScan, String>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            SCAN.with(|s| {
+                let mut s = s.borrow_mut();
+                let scan = s.get_or_insert_with(SecureScan::new);
+                match scan {
+                    Ok(scan) => {
+                        let own = freefall_windows::own_windows::own_pid();
+                        let hwnds = scan_targets(&probe::raw_windows(), rect, own, SCAN_WINDOWS);
+                        scan.scan(&hwnds, SCAN_NODES, SCAN_DEADLINE)
+                            .iter()
+                            .any(|f| super::overlaps(*f, rect))
+                    }
+                    Err(_) => true,
+                }
+            })
+        })
+    }
+
     /// For the diagnostics: how long a focus read takes here.
     pub fn focus_read_ms() -> Option<u128> {
         let s = SecureScan::new().ok()?;
@@ -251,6 +283,13 @@ mod win {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rects_overlap_only_when_they_share_area() {
+        assert!(super::overlaps([0.0, 0.0, 10.0, 10.0], [5.0, 5.0, 10.0, 10.0]));
+        assert!(!super::overlaps([0.0, 0.0, 10.0, 10.0], [10.0, 0.0, 5.0, 5.0]));
+        assert!(!super::overlaps([0.0, 0.0, 10.0, 10.0], [0.0, 20.0, 5.0, 5.0]));
+    }
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;

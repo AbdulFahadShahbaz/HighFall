@@ -206,6 +206,16 @@ impl Voice {
         self.talk.listening()
     }
 
+    /// The playback sink, for a new speech engine.
+    pub fn sink(&self) -> Sink {
+        self.sink.clone()
+    }
+
+    /// The speech generation, for a new speech engine.
+    pub fn generation(&self) -> Generation {
+        self.speaker.generation()
+    }
+
     pub fn live_on(&self) -> bool {
         self.live.is_on()
     }

@@ -1,0 +1,1541 @@
+//! The app on Windows (P0 phase B): one hidden top-level window owns the
+//! tray icon and receives every wake-up (host events, tray clicks, the
+//! command box, key edges from the hook thread, the consent question, the
+//! brain thread, voice events, overlay commands). The decisions are in
+//! [`crate::app`]; this file carries them out on the UI thread.
+//!
+//! Threads: the UI thread (STA, OleInitialize) owns the windows, the
+//! overlay and the voice package; the session worker owns `win::*` (MTA)
+//! and the hooks; the brain thread starts the brain. They meet only
+//! through channels and PostMessageW.
+//!
+//! Re-entrancy: modal windows (the disclosure, the app picker, the Drive
+//! dialog) and page windows that call back into the app run with the app
+//! state released. Every handler borrows the state with `try_borrow_mut`;
+//! a message that finds it busy is posted again, and its data waits in its
+//! queue.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, WM_COPYDATA,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::PCWSTR;
+
+use freefall_windows::hooks::{self, KeyEdge};
+
+use crate::app::{self, BrainAnswer, BrainService, Do};
+use crate::contracts::{
+    AppSettings, ConnStatus, HostApi, HostCommand, HostEvent, Mode, SecretStore, SessionInfo,
+    SettingsChange, StoreApi, SystemClock, UiSink, VoiceControl,
+};
+use crate::host::consent_bridge::{ANSWER_WAIT, ConsentQuestion};
+use crate::host::win_factory::WinFactory;
+use crate::host::{BrainManager, Host, HostHandle, channel_asker};
+use crate::overlay::draw_gate::{DrawGate, DrawShared};
+use crate::overlay::{Overlay, OverlayPrefs};
+use crate::pages::settings_panes::{Action, Effect as PageEffect, OptionList, Pane};
+use crate::pages::{self, DisclosureAnswer, HistoryCallbacks, PagesHost};
+use crate::shell::command_box::{CommandBox, WM_APP_BOX};
+use crate::shell::hotkeys::{HotkeyId, Hotkeys, KeyRouter};
+use crate::shell::tray::{self, Tray, TrayClick, WM_APP_TRAY};
+use crate::shell::ui_sink::{Inbox, WM_APP_HOST, WinUiSink};
+use crate::shell::{AppModel, Effect, single_instance, theme};
+use crate::store::history::{TaskBook, unix_ms};
+use crate::store::memory::MemoryStore;
+use crate::store::{self, Paths, Store};
+use crate::system;
+use crate::voice::{self, Generation, Speaker, Voice, VoiceDeps, VoiceEvent};
+use crate::{AppArgs, shell::ui_kit::wide};
+
+const WM_APP_KEYS: u32 = 0x8000 + 16;
+const WM_APP_CONSENT: u32 = 0x8000 + 17;
+const WM_APP_BRAIN: u32 = 0x8000 + 18;
+const WM_APP_VOICE: u32 = 0x8000 + 19;
+const WM_APP_OVERLAY: u32 = 0x8000 + 20;
+const WM_APP_LATER: u32 = 0x8000 + 21;
+const TIMER_TICK: usize = 1;
+const TIMER_SLOW: usize = 2;
+const TICK_MS: u32 = 100;
+const SLOW_MS: u32 = 1000;
+
+/// A queue another thread fills and the UI thread drains on a message.
+type Queue<T> = Arc<Mutex<VecDeque<T>>>;
+
+fn queue<T>() -> Queue<T> {
+    Arc::new(Mutex::new(VecDeque::new()))
+}
+
+fn drain<T>(q: &Queue<T>) -> Vec<T> {
+    q.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default()
+}
+
+/// Posts `msg` to the app window from any thread.
+fn wake(hwnd: isize, msg: u32) {
+    // SAFETY: posting to a window handle is allowed from any thread; a
+    // closed window makes it a no-op error.
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// A UiSink that can be cloned into every session's draw gate.
+#[derive(Clone)]
+struct SharedSink(Arc<Mutex<Box<dyn UiSink>>>);
+
+impl UiSink for SharedSink {
+    fn post(&self, e: HostEvent) {
+        if let Ok(s) = self.0.lock() {
+            s.post(e);
+        }
+    }
+}
+
+/// Work done with the app state released (modals, pages).
+enum Later {
+    Do(Do),
+    Consent(ConsentQuestion),
+    Onboarding { restart: bool },
+    /// The tray menu (TrackPopupMenu runs its own message loop).
+    Menu { x: i32, y: i32 },
+}
+
+struct App {
+    hwnd: HWND,
+    paths: Paths,
+    store: Store,
+    vault: Arc<dyn SecretStore>,
+    book: TaskBook,
+    memory: MemoryStore,
+    model: AppModel,
+    host: Option<Host>,
+    handle: HostHandle,
+    inboxes: Vec<Inbox>,
+    consent_tx: Option<Sender<bool>>,
+    consent_q: Queue<ConsentQuestion>,
+    brain: Option<BrainService>,
+    brain_q: Queue<BrainAnswer>,
+    /// The brain the session connects to: URL and owner token.
+    conn: Option<(String, Option<String>)>,
+    session: Option<SessionInfo>,
+    tray: Option<Tray>,
+    cbox: Option<CommandBox>,
+    overlay: Option<Overlay>,
+    overlay_q: Rc<RefCell<VecDeque<HostCommand>>>,
+    voice: Voice,
+    voice_q: Queue<VoiceEvent>,
+    voice_out: bool,
+    keys_rx: Receiver<KeyEdge>,
+    router: KeyRouter,
+    later: VecDeque<Later>,
+    elevation: system::elevation::ElevationWatch,
+    taskbar_created: u32,
+    dark: bool,
+    quitting: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the app state; None when it is busy (a re-entrant message)
+/// or gone.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+/// The app's entry on Windows: single instance, the windows, the loop.
+pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
+    let args = ctx.args;
+    let _ = system::minimal_dumps();
+    let Some(_guard) = single_instance::acquire_single_instance(raw) else {
+        return 0;
+    };
+    // SAFETY: once, on this (the UI) thread, before any window: STA for
+    // TaskDialog, the clipboard and WinRT toasts. win::init (MTA) runs on
+    // the session worker only.
+    unsafe {
+        let _ = OleInitialize(None);
+    }
+    let _ = crate::shell::ui_kit::init_common_controls();
+    let _ = crate::shell::notify::set_app_id();
+    let hwnd = match create_window() {
+        Ok(h) => h,
+        Err(_) => return 1,
+    };
+    let app = match App::new(hwnd, &args) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = crate::shell::notify::toast("Freefall could not start", &e);
+            // SAFETY: our own window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return 1;
+        }
+    };
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    // SAFETY: timers on our own window.
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
+        SetTimer(Some(hwnd), TIMER_SLOW, SLOW_MS, None);
+    }
+    start(&args);
+    if let Some(name) = &args.shot {
+        shot(name);
+    }
+    let mut msg = MSG::default();
+    // SAFETY: the standard message loop on the thread that owns the windows.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let boxed = with_app(|a| a.cbox.as_ref().is_some_and(|b| b.translate(&msg))).unwrap_or(false);
+            if boxed || pages::page_message(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    APP.with(|a| a.borrow_mut().take());
+    0
+}
+
+fn create_window() -> Result<HWND, String> {
+    let profile = std::env::var("FREEFALL_PROFILE").ok().filter(|p| !p.trim().is_empty());
+    let class = wide(&single_instance::window_class(profile.as_deref()));
+    let title = wide("Freefall");
+    // SAFETY: a class of our own with a static window procedure; the
+    // strings outlive the calls.
+    unsafe {
+        let inst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst.into(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        // A hidden top-level window (not message-only): only top-level
+        // windows hear TaskbarCreated and WM_SETTINGCHANGE broadcasts.
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl App {
+    fn new(hwnd: HWND, args: &AppArgs) -> Result<App, String> {
+        let paths = store::paths();
+        let mut store = Store::open(&paths);
+        let vault = store::default_vault();
+        // A fresh install gets its first model (Mac FirstModel): saved keys
+        // and the bundled picks; the slower checks refine it later.
+        let mut s = store.settings();
+        let picks = store::models::ModelPicks::bundled();
+        if store::settle_provider(&mut s, &vault.accounts(), &picks) {
+            let _ = store.update(s);
+        }
+        let mut book = TaskBook::load(&paths.history);
+        let offset = utc_offset_min();
+        book.set_utc_offset_min(offset);
+        let memory = MemoryStore::load(&paths.memory);
+        let target = hwnd.0 as isize;
+
+        // The worker's events, and the draw gate's.
+        let (sink, inbox) = WinUiSink::create(hwnd);
+        let (draw_sink, draw_inbox) = WinUiSink::create(hwnd);
+        let draw_sink = SharedSink(Arc::new(Mutex::new(draw_sink)));
+
+        // The overlay first: the session's draw gate shares its drawings.
+        let overlay_q: Rc<RefCell<VecDeque<HostCommand>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let q = overlay_q.clone();
+        let overlay = Overlay::with_shared(
+            Box::new(move |c| {
+                q.borrow_mut().push_back(c);
+                wake(target, WM_APP_OVERLAY);
+            }),
+            DrawShared::new(),
+            OverlayPrefs::from_settings(&store.settings()),
+        )
+        .ok();
+        let shared = overlay.as_ref().map(|o| o.shared());
+
+        // Key edges from the hook thread: a channel send and a wake only.
+        let (keys_tx, keys_rx) = channel::<KeyEdge>();
+        let keys_tx = Mutex::new(keys_tx);
+        let mut factory = WinFactory::new();
+        factory.keys = Some(Box::new(move |e| {
+            if let Ok(tx) = keys_tx.lock() {
+                let _ = tx.send(e);
+            }
+            wake(target, WM_APP_KEYS);
+        }));
+        if let Some(shared) = shared {
+            let s2 = draw_sink.clone();
+            factory.overlay = Some(Box::new(move || {
+                Box::new(draw_gate(shared.clone(), s2.clone())) as Box<dyn freefall_client_core::backend::Overlay>
+            }));
+        }
+        factory.opener = Some(Box::new(system::seams::opener));
+        factory.clipboard = Some(Box::new(system::seams::clipboard));
+        // F27: the password mask on every frame; if it cannot start, every
+        // frame is held rather than sent unmasked.
+        factory.filter = Some(Box::new(|| match system::seams::mask_filter() {
+            Ok(f) => f,
+            Err(e) => Box::new(move |_, _| Err(format!("{}{e}", freefall_client_core::backend::HELD_PREFIX))),
+        }));
+
+        let consent_q: Queue<ConsentQuestion> = queue();
+        let cq = consent_q.clone();
+        let (asker, consent_tx) = channel_asker(
+            Box::new(move |q| {
+                if let Ok(mut g) = cq.lock() {
+                    g.push_back(q);
+                }
+                wake(target, WM_APP_CONSENT);
+            }),
+            ANSWER_WAIT,
+        );
+        let opts = crate::host::HostOptions {
+            consent_path: Some(paths.consent.clone()),
+            ..Default::default()
+        };
+        let host = Host::spawn_with(factory, sink, Box::new(SystemClock), Box::new(asker), opts);
+        let handle = host.handle();
+
+        // The brain thread (only when the app starts the brain).
+        let brain_q: Queue<BrainAnswer> = queue();
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bq = brain_q.clone();
+        let brain = Some(BrainService::spawn(
+            BrainManager::new(exe, vault.clone(), paths.logs.clone()),
+            Box::new(move |a| {
+                if let Ok(mut g) = bq.lock() {
+                    g.push_back(a);
+                }
+                wake(target, WM_APP_BRAIN);
+            }),
+        ));
+
+        // Voice: microphone, speech and playback.
+        let voice_q: Queue<VoiceEvent> = queue();
+        let vq = voice_q.clone();
+        let events: voice::Events = Arc::new(move |e| {
+            if let Ok(mut g) = vq.lock() {
+                g.push_back(e);
+            }
+            wake(target, WM_APP_VOICE);
+        });
+        let (voice, voice_out) = build_voice(&store.settings(), handle.clone(), vault.as_ref(), events);
+
+        let s = store.settings();
+        let dark = theme::is_dark_taskbar();
+        let mut model = AppModel::new();
+        sync_model(&mut model, &s);
+        let tray = Tray::create(hwnd, model.tray_state(), dark).ok();
+        let mut cbox = CommandBox::create(hwnd, s.see_freefall).ok();
+        if let Some(b) = cbox.as_mut() {
+            b.set_palette(theme::current_palette());
+        }
+        let _ = args;
+        let mut app = App {
+            hwnd,
+            paths,
+            store,
+            vault,
+            book,
+            memory,
+            model,
+            host: Some(host),
+            handle,
+            inboxes: vec![inbox, draw_inbox],
+            consent_tx: Some(consent_tx),
+            consent_q,
+            brain,
+            brain_q,
+            conn: None,
+            session: None,
+            tray,
+            cbox,
+            overlay,
+            overlay_q,
+            voice,
+            voice_q,
+            voice_out,
+            keys_rx,
+            router: KeyRouter::new(s.companion.talk),
+            later: VecDeque::new(),
+            elevation: Default::default(),
+            taskbar_created: tray::taskbar_created_message(),
+            dark,
+            quitting: false,
+        };
+        app.apply_shortcuts(&s);
+        app.refresh_recent();
+        app.apply_visibility(&s);
+        Ok(app)
+    }
+
+    fn settings(&self) -> AppSettings {
+        self.store.settings()
+    }
+
+    // ---- the brain and the session
+
+    /// Start (or restart) the brain, then open the session.
+    fn start_brain(&mut self) {
+        let s = self.settings();
+        if !s.onboarded {
+            return;
+        }
+        if s.auto_start_brain
+            && let Some(b) = self.brain.as_mut()
+        {
+            self.model.apply(&HostEvent::Status(ConnStatus::Connecting), now());
+            b.ensure(app::brain_spec(&s));
+            self.refresh();
+            return;
+        }
+        self.conn = Some((s.brain_url.clone(), None));
+        self.connect();
+    }
+
+    fn on_brain(&mut self, (ticket, r): BrainAnswer) {
+        if self.brain.as_ref().is_some_and(|b| b.latest() != ticket) {
+            return; // an older start: a newer one is on its way
+        }
+        match r {
+            Ok((url, token, notes)) => {
+                for n in notes {
+                    self.notice(&n);
+                }
+                self.conn = Some((url, token));
+                self.connect();
+            }
+            Err(e) => {
+                let reason = crate::host::plain_reason(&e);
+                self.model.apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
+                self.refresh();
+            }
+        }
+    }
+
+    /// Open (or reopen) the session with the current settings.
+    fn connect(&mut self) {
+        let s = self.settings();
+        if !s.onboarded {
+            return;
+        }
+        let Some((url, token)) = self.conn.clone() else {
+            self.start_brain();
+            return;
+        };
+        let features = app::features(self.overlay.is_some(), self.voice_out);
+        match app::session_spec(&s, &url, token, features, app::memory_text(&s, &self.memory)) {
+            Some(spec) => self.handle.send(HostCommand::Connect(spec)),
+            None => {
+                self.notice("Pick the app Freefall may see (Private mode).");
+                self.later.push_back(Later::Do(Do::PickApp));
+            }
+        }
+    }
+
+    /// Save settings and do what the change needs.
+    fn save(&mut self, new: AppSettings, change: SettingsChange, effect: PageEffect) -> Result<(), String> {
+        let old = self.settings();
+        let classified = self.store.update(new.clone())?;
+        let change = match (change, classified) {
+            (SettingsChange::Restart, _) | (_, SettingsChange::Restart) => SettingsChange::Restart,
+            (SettingsChange::Reconnect, _) | (_, SettingsChange::Reconnect) => SettingsChange::Reconnect,
+            _ => SettingsChange::Nothing,
+        };
+        self.apply_local(&old, &new, effect);
+        if !old.onboarded && new.onboarded {
+            self.start_brain();
+            return Ok(());
+        }
+        match app::change_for_brain(change, new.auto_start_brain) {
+            SettingsChange::Restart => self.start_brain(),
+            SettingsChange::Reconnect => self.connect(),
+            SettingsChange::Nothing => {}
+        }
+        Ok(())
+    }
+
+    /// The local effects of a settings change (overlay, voice, shortcuts,
+    /// memory, own windows).
+    fn apply_local(&mut self, old: &AppSettings, new: &AppSettings, effect: PageEffect) {
+        sync_model(&mut self.model, new);
+        if let Some(o) = self.overlay.as_mut() {
+            o.set_style(&OverlayPrefs::from_settings(new));
+        }
+        self.apply_visibility(new);
+        let speech = old.voice_on != new.voice_on
+            || old.voice_engine != new.voice_engine
+            || old.voice_name != new.voice_name
+            || old.voice_rate != new.voice_rate
+            || effect == PageEffect::Speech;
+        if speech {
+            let engine = speech_engine(new, self.vault.as_ref(), self.voice_sink(), self.voice_gen());
+            self.voice.set_speech_engine(engine);
+        }
+        self.voice.set_device(new.companion.microphone_id.clone());
+        self.voice.set_language(&new.voice_language);
+        self.voice
+            .set_voice_kept_local(voice::speech_models::voice_kept_local(new));
+        if old.companion != new.companion || effect == PageEffect::Shortcuts {
+            self.apply_shortcuts(new);
+        }
+        if effect == PageEffect::Memory || old.companion.memory_enabled != new.companion.memory_enabled {
+            let text = app::memory_text(new, &self.memory).unwrap_or_default();
+            self.handle.send(HostCommand::SetMemory(text));
+        }
+        self.refresh();
+    }
+
+    fn apply_visibility(&mut self, s: &AppSettings) {
+        if let Some(o) = self.overlay.as_mut() {
+            o.set_visible_to_capture(s.see_freefall, s.drawings_visible);
+        }
+        if let Some(b) = self.cbox.as_mut() {
+            b.set_visible_to_capture(s.see_freefall);
+        }
+    }
+
+    fn apply_shortcuts(&mut self, s: &AppSettings) {
+        let talk = s
+            .companion
+            .talk
+            .or_else(|| Some(crate::shell::default_talk(crate::shell::hotkeys::has_ime_keyboard())));
+        Hotkeys::unregister_all(self.hwnd);
+        let mut problems = vec![];
+        for (id, r) in Hotkeys::register(self.hwnd, s.companion.open, s.companion.stop) {
+            if let Err(e) = r {
+                problems.push(format!("{id:?}: {e}"));
+            }
+        }
+        if let Some(Err(e)) = Hotkeys::register_talk(self.hwnd, talk) {
+            problems.push(e);
+        }
+        // The hook must not take the talk chord for the user taking over.
+        hooks::set_talk_chord(talk.map(|c| (c.vk, c.mod_bits())));
+        for a in self.router.set_talk(talk) {
+            self.run(app::on_shell(a));
+        }
+        self.model.talk = talk;
+        self.model.shortcut_note = problems.into_iter().next();
+    }
+
+    fn voice_sink(&self) -> voice::speaker::Sink {
+        self.voice.sink()
+    }
+
+    fn voice_gen(&self) -> Generation {
+        self.voice.generation()
+    }
+
+    // ---- events
+
+    fn on_host_events(&mut self) {
+        let events: Vec<HostEvent> = self.inboxes.iter().flat_map(|i| i.drain()).collect();
+        for e in events {
+            self.on_host_event(e);
+        }
+        self.refresh();
+    }
+
+    fn on_host_event(&mut self, e: HostEvent) {
+        let now_ms = now();
+        let s = self.settings();
+        match &e {
+            HostEvent::Created(info) => {
+                self.session = Some(info.clone());
+                self.book.begin_session(app::session_mode(&s).as_str(), unix_ms());
+                let (recipients, _) = recipients_for(info, self.conn.as_ref().map(|c| c.0.as_str()));
+                if let Some(b) = self.cbox.as_mut() {
+                    b.set_recipients(recipients);
+                }
+            }
+            HostEvent::Task(u) => {
+                self.book.on_task(u, unix_ms());
+                let first_run = !s.onboarded;
+                if store::memory::remembers(u, s.companion.memory_enabled, first_run) {
+                    let _ = self.memory.record(&u.title, unix_ms());
+                }
+                let _ = self.book.save();
+                self.refresh_recent();
+                pages::refresh_history();
+            }
+            HostEvent::Clock(c) => {
+                self.book.on_clock(c);
+                pages::refresh_history();
+            }
+            HostEvent::Style(st) => match app::apply_style(&s, st) {
+                Ok(new) => {
+                    let _ = self.save(new, SettingsChange::Nothing, PageEffect::Overlay);
+                }
+                Err(why) => self.notice(&why),
+            },
+            HostEvent::Status(ConnStatus::Off) => self.session = None,
+            _ => {}
+        }
+        // The voice package speaks `say` itself and plays voice_out.
+        self.voice.on_host_event(&e);
+        if let Some(o) = self.overlay.as_mut() {
+            o.on_host_event(&e);
+        }
+        let suppressed = matches!(&e, HostEvent::Error { code, speech_fallback, .. }
+            if self.voice.takes_error(code, *speech_fallback));
+        if suppressed {
+            return;
+        }
+        for fx in self.model.apply(&e, now_ms) {
+            match fx {
+                Effect::Speak(_) => {} // spoken by the voice package from the same event
+                Effect::ShowConfirm(p) => {
+                    if !s.show_buddy || self.overlay.is_none() {
+                        let _ = crate::shell::notify::toast("Freefall asks", &p.summary);
+                    }
+                }
+                Effect::Notice(n) => self.notice(&n),
+                Effect::Flush => self.voice.hush(),
+                Effect::RecordWait { cmd_id, ms } => self.book.on_confirm_waited(&cmd_id, ms),
+            }
+        }
+        self.voice.set_busy(self.model.task_running());
+    }
+
+    fn on_keys(&mut self) {
+        let task = self.model.task_running();
+        let confirm = self.model.confirm.is_some();
+        while let Ok(e) = self.keys_rx.try_recv() {
+            if confirm && let KeyEdge::Down { vk, injected, .. } = e {
+                if vk == 0x0D {
+                    if let Some(o) = self.overlay.as_mut() {
+                        o.answer_key(true, injected);
+                    }
+                    continue;
+                }
+                if vk == 0x1B && let Some(o) = self.overlay.as_mut() {
+                    o.answer_key(false, injected);
+                }
+            }
+            for a in self.router.on_edge(e, task) {
+                self.run(app::on_shell(a));
+            }
+        }
+    }
+
+    fn on_voice(&mut self) {
+        for e in drain(&self.voice_q) {
+            match e {
+                VoiceEvent::Listening(on) => {
+                    self.model.set_listening(on);
+                    if let Some(o) = self.overlay.as_mut() {
+                        o.set_mic_open(on);
+                    }
+                }
+                VoiceEvent::Notice(n) => self.notice(&n),
+                VoiceEvent::Error { short, .. } => self.notice(&short),
+                VoiceEvent::Stalled => self.notice("No sound from the microphone."),
+                VoiceEvent::Transcript(t) => self.model.live_line = Some(format!("You: {t}")),
+                VoiceEvent::Level(_) | VoiceEvent::Recovered | VoiceEvent::Fps(_) => {}
+            }
+        }
+        self.refresh();
+    }
+
+    fn on_overlay(&mut self) {
+        let cmds: Vec<HostCommand> = self.overlay_q.borrow_mut().drain(..).collect();
+        for c in cmds {
+            if c == HostCommand::Stop {
+                self.voice.hush();
+                self.model.user_stopped(now());
+            }
+            self.handle.send(c);
+        }
+        self.refresh();
+    }
+
+    fn on_tray(&mut self, w: WPARAM, l: LPARAM) {
+        match tray::decode_callback(w.0, l.0) {
+            TrayClick::Toggle => self.toggle_box(),
+            TrayClick::Menu { x, y } => self.later.push_back(Later::Menu { x, y }),
+            TrayClick::Balloon => self.toggle_box(),
+            TrayClick::None => {}
+        }
+    }
+
+    fn on_box(&mut self) {
+        let actions = self.cbox.as_mut().map(|b| b.take_actions()).unwrap_or_default();
+        let s = self.settings();
+        for a in actions {
+            if a == crate::shell::command_box::CommandAction::MicToggled {
+                let on = !self.voice.listening();
+                self.run(vec![Do::Talk(on)]);
+                continue;
+            }
+            if a == crate::shell::command_box::CommandAction::Dismiss {
+                self.model.dismiss_answer();
+            }
+            self.run(app::on_command(a, &s));
+        }
+        self.refresh();
+    }
+
+    fn on_hotkey(&mut self, w: WPARAM) {
+        if let Some(a) = HotkeyId::from_wparam(w.0).and_then(crate::shell::hotkeys::on_hotkey) {
+            self.run(app::on_shell(a));
+        }
+    }
+
+    /// Every second: the elevated-window notice in Drive, the speaker's
+    /// health for voice.out.
+    fn on_slow_tick(&mut self) {
+        if app::session_mode(&self.settings()) == Mode::Drive && self.session.is_some() {
+            // SAFETY: a plain read of the foreground window.
+            let fg = unsafe { GetForegroundWindow() }.0 as isize;
+            let blocked = system::elevation::foreground_elevated();
+            if self.elevation.on_foreground(fg, blocked) == Some(true) {
+                self.notice(&system::elevation::notice(None));
+            }
+        }
+        if let Some(o) = self.overlay.as_mut() {
+            for e in o.take_errors() {
+                let _ = e; // drawing errors go to the brain as acks
+            }
+        }
+    }
+
+    // ---- doing things
+
+    fn run(&mut self, dos: Vec<Do>) {
+        for d in dos {
+            match d {
+                Do::Host(c) => self.handle.send(c),
+                Do::Save(new, change, effect) => {
+                    if let Err(e) = self.save(*new, change, effect) {
+                        self.notice(&e);
+                    }
+                }
+                Do::Copy(t) => {
+                    let _ = crate::shell::clipboard::copy_text(&t);
+                }
+                Do::CopyReport => self.copy_report(),
+                Do::Retry => {
+                    self.conn = None;
+                    self.start_brain();
+                }
+                Do::Talk(on) => {
+                    let input = if on {
+                        voice::TalkInput::ChordDown
+                    } else {
+                        voice::TalkInput::ChordUp { pointer: cursor() }
+                    };
+                    if let Err(e) = self.voice.on_talk(input) {
+                        self.notice(&e);
+                    }
+                }
+                Do::Hush => {
+                    self.voice.hush();
+                    if let Some(o) = self.overlay.as_mut() {
+                        o.user_clear();
+                    }
+                }
+                Do::ToggleBox => self.toggle_box(),
+                Do::UserStopped => self.model.user_stopped(now()),
+                Do::AcceptOffer => {
+                    let s = self.settings();
+                    match self.model.offer.clone().and_then(|o| o.provider) {
+                        Some(p) => {
+                            let mut n = s.clone();
+                            n.provider = p.clone();
+                            n.model = store::models::provider(&p).default_model.to_string();
+                            store::models::user_chose(&mut n);
+                            self.model.offer = None;
+                            let _ = self.save(n, SettingsChange::Restart, PageEffect::None);
+                        }
+                        None => self.later.push_back(Later::Do(Do::OpenSettings(Pane::Models))),
+                    }
+                }
+                // Windows and modals: with the state released.
+                d @ (Do::AskDrive | Do::PickApp | Do::OpenSettings(_) | Do::OpenHistory | Do::Quit) => {
+                    self.later.push_back(Later::Do(d))
+                }
+            }
+        }
+        if !self.later.is_empty() {
+            wake(self.hwnd.0 as isize, WM_APP_LATER);
+        }
+    }
+
+    fn toggle_box(&mut self) {
+        let anchor: Option<RECT> = self.tray.as_ref().and_then(|t| t.anchor_rect());
+        if let Some(b) = self.cbox.as_mut() {
+            b.toggle(&self.model, anchor);
+        }
+    }
+
+    fn notice(&mut self, text: &str) {
+        let shown_on_overlay = self.overlay.is_some() && self.settings().show_buddy;
+        if !shown_on_overlay {
+            if let Some(t) = self.tray.as_ref() {
+                t.balloon("Freefall", text);
+            }
+        } else if let Some(o) = self.overlay.as_mut() {
+            o.on_host_event(&HostEvent::Notice(text.to_string()));
+        }
+    }
+
+    fn copy_report(&mut self) {
+        let s = self.settings();
+        let secrets: Vec<String> = self.vault.accounts().iter().filter_map(|a| self.vault.get(a)).collect();
+        let status = format!("{:?}", self.handle.status());
+        let report = store::diagnostic_report(&self.paths, &s, &status, &secrets);
+        match crate::shell::clipboard::copy_text(&report) {
+            Ok(()) => self.notice("A report is on the clipboard (keys and tokens removed)."),
+            Err(e) => self.notice(&e),
+        }
+    }
+
+    fn check_updates(&mut self) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(python) = crate::host::brain_manager::find_python(&exe) else {
+            self.notice("Updates come with the installed Freefall (no bundled brain here).");
+            return;
+        };
+        let target = self.hwnd.0 as isize;
+        let q = self.voice_q.clone();
+        std::thread::spawn(move || {
+            let mut r = system::updates::PythonRunner { python, env: vec![] };
+            let info = system::updates::check(&mut r, env!("CARGO_PKG_VERSION"));
+            let line = match info {
+                system::updates::UpdateInfo::Available(o) => format!(
+                    "Freefall {} is available. Get it from the release page or the next installer.",
+                    o.version
+                ),
+                system::updates::UpdateInfo::UpToDate(_) => "Freefall is up to date.".into(),
+                other => format!("Could not check for updates: {other:?}"),
+            };
+            if let Ok(mut g) = q.lock() {
+                g.push_back(VoiceEvent::Notice(line));
+            }
+            wake(target, WM_APP_VOICE);
+        });
+    }
+
+    fn refresh_recent(&mut self) {
+        self.model.set_recent(app::recent_items(&self.book, unix_ms()));
+    }
+
+    /// The tray and the box show the model.
+    fn refresh(&mut self) {
+        let recipients: Vec<String> = self
+            .session
+            .as_ref()
+            .map(|i| recipients_for(i, self.conn.as_ref().map(|c| c.0.as_str())).0)
+            .unwrap_or_default();
+        let tip = self.model.tooltip(&recipients);
+        if let Some(t) = self.tray.as_mut() {
+            t.update(self.model.tray_state(), &tip);
+        }
+        if let Some(b) = self.cbox.as_mut()
+            && b.is_visible()
+        {
+            b.refresh(&self.model);
+        }
+    }
+
+    /// Quit: answer a pending question no, stop the session (input
+    /// released), the brain, the hooks; then save and end the loop.
+    fn quit(&mut self) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.consent_tx = None;
+        self.voice.hush();
+        self.handle.send(HostCommand::Disconnect);
+        if let Some(h) = self.host.take() {
+            h.shutdown();
+        }
+        if let Some(b) = self.brain.take() {
+            b.shutdown();
+        }
+        Hotkeys::unregister_all(self.hwnd);
+        let _ = self.book.save();
+        let _ = self.memory.save();
+        self.overlay = None;
+        self.cbox = None;
+        self.tray = None;
+        // SAFETY: our own window; WM_DESTROY ends the loop.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// The model's copies of the settings it shows.
+fn sync_model(m: &mut AppModel, s: &AppSettings) {
+    m.mode = app::session_mode(s);
+    m.drive_allowed = s.drive_consent;
+    m.confirm_cap_s = s.countdown.clamp(1, 10);
+    m.share = match app::capture_choice(s) {
+        Some(crate::contracts::CaptureChoice::App { exe }) => crate::shell::Share::App(exe),
+        None => crate::shell::Share::App(String::new()),
+        Some(_) => crate::shell::Share::Screen,
+    };
+}
+
+/// Who receives data (for the box and the disclosure), from the brain's
+/// session.created.
+fn recipients_for(info: &SessionInfo, url: Option<&str>) -> (Vec<String>, String) {
+    let created: freefall_client_core::protocol::SessionCreated = match serde_json::from_value(serde_json::json!({
+        "session": "s", "brain": "freefall",
+        "provider": info.provider, "decider": info.decider, "stt": info.stt, "voice_local": info.voice_local,
+    })) {
+        Ok(c) => c,
+        Err(_) => return (vec![], String::new()),
+    };
+    let who = crate::host::consent_bridge::recipients(&created, url.unwrap_or(""));
+    let line = freefall_client_core::disclosure::line(&created, &freefall_client_core::disclosure::env_base_url);
+    (who, line)
+}
+
+fn draw_gate(shared: Arc<DrawShared>, sink: SharedSink) -> DrawGate {
+    DrawGate::new(shared, Box::new(sink), Box::new(SystemClock))
+        .with_pointer(Box::new(crate::overlay::window::cursor_pos))
+        .with_window_at(Box::new(crate::overlay::window::window_at))
+        .with_secure_check(system::seams::secure_check())
+}
+
+/// The voice package with the real microphone, speaker and recognizer.
+fn build_voice(
+    s: &AppSettings,
+    host: HostHandle,
+    vault: &dyn SecretStore,
+    events: voice::Events,
+) -> (Voice, bool) {
+    let player = voice::Player::new();
+    let works = player.as_ref().is_ok_and(|p| p.works());
+    let sink: voice::speaker::Sink = match player {
+        Ok(p) => Arc::new(Mutex::new(p)),
+        Err(_) => Arc::new(Mutex::new(voice::PcmRing::default())),
+    };
+    let gid = Generation::new();
+    let engine = speech_engine(s, vault, sink.clone(), gid.clone());
+    let host: voice::SharedHost = Arc::new(Mutex::new(Box::new(host) as Box<dyn HostApi>));
+    let mut v = Voice::new(VoiceDeps {
+        host,
+        mic: Box::new(voice::WasapiMic),
+        sink,
+        speaker: Speaker::new(gid, engine),
+        recognizer: Some(Arc::new(voice::SapiRecognizer)),
+        access: Box::new(voice::mic_access),
+        clock: Arc::new(SystemClock),
+        events,
+    });
+    v.set_device(s.companion.microphone_id.clone());
+    v.set_language(&s.voice_language);
+    v.set_voice_kept_local(voice::speech_models::voice_kept_local(s));
+    (v, works)
+}
+
+/// Spoken replies as the settings ask (Mac Speech.make): off, the
+/// on-device voice, or OpenAI with the on-device voice behind it.
+fn speech_engine(
+    s: &AppSettings,
+    vault: &dyn SecretStore,
+    sink: voice::speaker::Sink,
+    gid: Generation,
+) -> Option<Box<dyn voice::SpeechEngine>> {
+    let key = vault.get("OPENAI_API_KEY").filter(|k| !k.is_empty());
+    match voice::choose_engine(s, key.is_some()) {
+        voice::EngineChoice::Off => None,
+        voice::EngineChoice::System { voice, rate } => voice::SystemTts::new(voice.as_deref(), rate, gid, sink)
+            .ok()
+            .map(|t| Box::new(t) as Box<dyn voice::SpeechEngine>),
+        voice::EngineChoice::OpenAi {
+            voice,
+            rate,
+            fallback_voice,
+        } => {
+            let fallback = voice::SystemTts::new(fallback_voice.as_deref(), rate, gid.clone(), sink.clone())
+                .ok()
+                .map(|t| Arc::new(Mutex::new(Box::new(t) as Box<dyn voice::SpeechEngine>)));
+            let cloud = voice::openai_tts::CloudVoice {
+                key: key.unwrap_or_default(),
+                voice,
+                rate,
+            };
+            Some(Box::new(voice::openai_tts::OpenAiTts::new(
+                cloud,
+                gid,
+                sink,
+                Box::new(voice::openai_tts::WinHttpFetch),
+                fallback,
+                Arc::new(|_e: String| {}),
+            )))
+        }
+    }
+}
+
+fn now() -> u64 {
+    freefall_windows::injected::now_ms()
+}
+
+fn cursor() -> Option<(f64, f64)> {
+    let mut p = POINT::default();
+    // SAFETY: a plain read into a local.
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| (p.x as f64, p.y as f64))
+}
+
+/// Minutes east of UTC (History's Today and Yesterday).
+fn utc_offset_min() -> i32 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // SAFETY: fills a local struct.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    let daylight = id == 2; // TIME_ZONE_ID_DAYLIGHT
+    -(tz.Bias + if daylight { tz.DaylightBias } else { tz.StandardBias })
+}
+
+// ---- with the state released
+
+/// First run: onboarding (then the disclosure, asked by the worker before
+/// the first frame). Later runs: the brain and the session.
+fn start(args: &AppArgs) {
+    let onboarded = with_app(|a| a.settings().onboarded).unwrap_or(true);
+    if onboarded {
+        with_app(|a| a.start_brain());
+    } else if !args.background {
+        run_later(Later::Onboarding { restart: false });
+    }
+}
+
+fn run_pending() {
+    loop {
+        let next = with_app(|a| a.later.pop_front()).flatten();
+        let Some(l) = next else { break };
+        run_later(l);
+    }
+}
+
+fn run_later(l: Later) {
+    let hwnd = with_app(|a| a.hwnd);
+    let host: Rc<dyn PagesHost> = Rc::new(AppPages);
+    match l {
+        Later::Onboarding { restart } => {
+            let _ = pages::open_onboarding(hwnd, host, restart);
+        }
+        Later::Consent(q) => ask_consent(hwnd, q),
+        Later::Menu { x, y } => {
+            let Some(tray) = with_app(|a| a.tray.take()).flatten() else { return };
+            let items = tray::menu(Some(("Check for updates\u{2026}", true)), None);
+            let picked = tray.show_menu(&items, x, y);
+            with_app(|a| a.tray = Some(tray));
+            match picked {
+                Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
+                Some(tray::ID_QUIT) => run_later(Later::Do(Do::Quit)),
+                Some(tray::ID_CHECK_UPDATES) => {
+                    with_app(|a| a.check_updates());
+                }
+                _ => {}
+            }
+        }
+        Later::Do(Do::OpenSettings(pane)) => {
+            let _ = pages::open_settings(hwnd, pane, host);
+        }
+        Later::Do(Do::OpenHistory) => open_history(hwnd),
+        Later::Do(Do::PickApp) => {
+            let Some(s) = with_app(|a| a.settings()) else { return };
+            if let Some(exe) = pages::pick_app(hwnd, &s.private_app, s.see_freefall) {
+                let mut n = s.clone();
+                n.private_app = exe;
+                n.capture_mode = "app".into();
+                with_app(|a| a.save(n, SettingsChange::Reconnect, PageEffect::None));
+            }
+        }
+        Later::Do(Do::AskDrive) => {
+            let Some(s) = with_app(|a| a.settings()) else { return };
+            let target = Some(s.private_app.clone()).filter(|p| !p.is_empty());
+            let (n, change) = pages::drive_consent::select_drive(&s, &mut || {
+                pages::ask_drive_consent(hwnd, target.as_deref())
+            });
+            with_app(|a| a.save(n, change, PageEffect::None));
+        }
+        Later::Do(Do::Quit) => {
+            with_app(|a| a.quit());
+        }
+        Later::Do(d) => {
+            with_app(|a| a.run(vec![d]));
+        }
+    }
+}
+
+/// The disclosure before the first frame (asked by the session worker).
+fn ask_consent(hwnd: Option<HWND>, q: ConsentQuestion) {
+    let Some(s) = with_app(|a| a.settings()) else { return };
+    let voice_local = with_app(|a| a.session.as_ref().is_some_and(|i| i.voice_local)).unwrap_or(false);
+    let view = pages::disclosure::view(
+        &q.recipients,
+        &q.sharing,
+        &s.capture_mode,
+        &s.private_app,
+        voice_local,
+        s.disclosure_recipients.as_deref(),
+    );
+    let answer = pages::ask_disclosure(hwnd, &view, s.see_freefall);
+    let yes = answer == DisclosureAnswer::Understand
+        && pages::disclosure::may_accept(&s.capture_mode, &s.private_app);
+    with_app(|a| {
+        if let Some(tx) = &a.consent_tx {
+            let _ = tx.send(yes);
+        }
+        if yes {
+            let n = pages::disclosure::accept_into(&s, &q.recipients);
+            let _ = a.store.update(n);
+        }
+    });
+    if matches!(answer, DisclosureAnswer::UsePrivate | DisclosureAnswer::ShareWholeScreen) {
+        let n = pages::disclosure::switch_scope(&s, answer);
+        let needs_app = n.capture_mode == "app" && n.private_app.trim().is_empty();
+        with_app(|a| a.save(n, SettingsChange::Reconnect, PageEffect::None));
+        if needs_app {
+            run_later(Later::Do(Do::PickApp));
+        }
+    }
+}
+
+fn open_history(hwnd: Option<HWND>) {
+    let see = with_app(|a| a.settings().see_freefall).unwrap_or(false);
+    let offset = utc_offset_min();
+    let cb = HistoryCallbacks {
+        tasks: Box::new(|| with_app(|a| app::history_tasks(&a.book)).unwrap_or_default()),
+        replay: Box::new(|c| {
+            with_app(|a| {
+                let s = a.settings();
+                if s.mode != Mode::DryRun {
+                    let mut n = s.clone();
+                    n.mode = Mode::DryRun;
+                    let _ = a.save(n, SettingsChange::Reconnect, PageEffect::None);
+                }
+                a.handle.send(c);
+            });
+        }),
+        copy: Box::new(|t: &str| crate::shell::clipboard::copy_text(t)),
+        utc_offset_min: offset,
+        now_ms: Box::new(unix_ms),
+        see_freefall: see,
+    };
+    let _ = pages::open_history(hwnd, cb);
+}
+
+fn shot(name: &str) {
+    let page = match name {
+        "settings" => Some(Later::Do(Do::OpenSettings(Pane::General))),
+        "history" => Some(Later::Do(Do::OpenHistory)),
+        "onboarding" => Some(Later::Onboarding { restart: true }),
+        _ => None,
+    };
+    if let Some(p) = page {
+        run_later(p);
+    }
+    let out = std::env::current_dir().unwrap_or_default();
+    let _ = system::shot(name, &out);
+}
+
+/// The pages' view of the app.
+struct AppPages;
+
+impl PagesHost for AppPages {
+    fn settings(&self) -> AppSettings {
+        with_app(|a| a.settings()).unwrap_or_default()
+    }
+
+    fn save(&self, new: AppSettings, change: SettingsChange, effect: PageEffect) -> Result<(), String> {
+        with_app(|a| a.save(new, change, effect)).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
+        // A picker the save asked for (Background without an app).
+        run_pending();
+        Ok(())
+    }
+
+    fn send(&self, c: HostCommand) {
+        with_app(|a| a.handle.send(c));
+    }
+
+    fn status(&self) -> ConnStatus {
+        with_app(|a| a.handle.status()).unwrap_or(ConnStatus::Off)
+    }
+
+    fn options(&self, list: OptionList) -> Vec<(String, String)> {
+        let s = self.settings();
+        match list {
+            OptionList::Providers => store::providers()
+                .iter()
+                .map(|p| (p.name.to_string(), p.name.to_string()))
+                .collect(),
+            OptionList::Microphones => {
+                voice::devices::picker_rows(s.companion.microphone_id.as_deref(), &voice::input_devices())
+                    .into_iter()
+                    .map(|(id, name)| (id.unwrap_or_default(), name))
+                    .collect()
+            }
+            OptionList::Voices => {
+                let mut v = vec![(String::new(), "Default voice".to_string())];
+                if s.voice_engine == "openai" {
+                    v.extend(voice::speaker::CLOUD_VOICES.iter().map(|n| (n.to_string(), n.to_string())));
+                } else {
+                    v.extend(voice::SystemTts::voices());
+                }
+                v
+            }
+            OptionList::Displays => displays(),
+            OptionList::Languages => voice::speech_models::LANGUAGES
+                .iter()
+                .map(|(c, n)| (c.to_string(), n.to_string()))
+                .collect(),
+            OptionList::SpeechModels => std::iter::once((String::new(), "The model's own".to_string()))
+                .chain(
+                    voice::speech_models::MODELS
+                        .iter()
+                        .map(|m| (m.id.to_string(), format!("{} ({})", m.name, m.size))),
+                )
+                .collect(),
+            OptionList::LiveProviders => vec![
+                (String::new(), "Pick one for the model".into()),
+                ("openai-realtime".into(), "OpenAI Realtime".into()),
+                ("gemini-live".into(), "Gemini Live".into()),
+            ],
+            OptionList::KeyAccounts => {
+                let live = Some(s.live_provider.trim()).filter(|l| !l.is_empty());
+                let saved = with_app(|a| a.vault.accounts()).unwrap_or_default();
+                store::models::key_accounts(&s.provider, live)
+                    .into_iter()
+                    .map(|acct| {
+                        let label = if saved.contains(&acct) {
+                            format!("{acct} (Saved in Credential Manager)")
+                        } else {
+                            acct.clone()
+                        };
+                        (acct, label)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn save_key(&self, account: &str, key: &str) -> Result<String, String> {
+        let key = store::vault::clean_key(key)?;
+        let provider = store::providers()
+            .iter()
+            .find(|p| p.key_account == Some(account))
+            .map(|p| p.name)
+            .unwrap_or("OpenAI");
+        let verdict = store::check_key(provider, &key, None, store::default_http().as_ref());
+        let line = match verdict {
+            store::KeyVerdict::Refused(why) => return Err(why),
+            store::KeyVerdict::Good => "Saved in Credential Manager.",
+            store::KeyVerdict::Limited => "Saved in Credential Manager. The key works but is over its limit.",
+            store::KeyVerdict::NoAnswer => "Saved in Credential Manager. It could not be checked now.",
+            store::KeyVerdict::NotVerified => "Saved in Credential Manager (not checked).",
+        };
+        with_app(|a| {
+            a.vault.set(account, &key)?;
+            // The brain gets keys at start: restart it when it needs this one.
+            let s = a.settings();
+            if app::brain_spec(&s).key_accounts.iter().any(|k| k == account) {
+                a.start_brain();
+            }
+            Ok::<(), String>(())
+        })
+        .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
+        Ok(line.into())
+    }
+
+    fn action(&self, a: Action) -> Result<Option<String>, String> {
+        match a {
+            Action::Retry => {
+                with_app(|x| x.run(vec![Do::Retry]));
+                Ok(None)
+            }
+            Action::RunOnboarding => {
+                run_later(Later::Onboarding { restart: true });
+                Ok(None)
+            }
+            Action::CopyReport => {
+                with_app(|x| x.copy_report());
+                Ok(Some("A report is on the clipboard.".into()))
+            }
+            Action::ClearMemory => with_app(|x| {
+                x.memory.clear()?;
+                x.handle.send(HostCommand::SetMemory(String::new()));
+                Ok(Some("Memory cleared.".into()))
+            })
+            .unwrap_or_else(|| Err("Freefall is busy; try again.".into())),
+            Action::PlayTestReply => {
+                with_app(|x| x.voice.say("This is how Freefall's replies sound."));
+                Ok(None)
+            }
+            Action::CheckUpdates => {
+                with_app(|x| x.check_updates());
+                Ok(Some("Checking for updates…".into()))
+            }
+            Action::Permissions => {
+                let _ = pages::permissions::open_mic_settings();
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn login_item(&self) -> Option<bool> {
+        store::login_item_enabled().ok()
+    }
+
+    fn set_login_item(&self, on: bool) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        store::set_login_item(on, &exe)
+    }
+
+    fn app_notes(&self) -> Vec<(String, String)> {
+        notes(store::NotesOp::List).unwrap_or_default()
+    }
+
+    fn add_note(&self, app: &str, note: &str) -> Result<(), String> {
+        notes(store::NotesOp::Add {
+            app: app.to_string(),
+            text: note.to_string(),
+        })
+        .map(|_| ())
+    }
+
+    fn remove_note(&self, app: &str) -> Result<(), String> {
+        notes(store::NotesOp::Remove { app: app.to_string() }).map(|_| ())
+    }
+
+    fn recipients(&self) -> (Vec<String>, String) {
+        with_app(|a| {
+            a.session
+                .as_ref()
+                .map(|i| recipients_for(i, a.conn.as_ref().map(|c| c.0.as_str())))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    fn first_look(&self) -> Result<(), String> {
+        Err("The first look needs a running session; the practice below shows the same on your screen.".into())
+    }
+
+    fn practice(&self, text: &str) -> Result<(), String> {
+        let text = text.to_string();
+        with_app(|a| {
+            let s = a.settings();
+            if s.mode != Mode::DryRun {
+                let mut n = s.clone();
+                n.mode = Mode::DryRun;
+                a.save(n, SettingsChange::Reconnect, PageEffect::None)?;
+            } else if a.session.is_none() {
+                a.connect();
+            }
+            a.handle.send(HostCommand::SendText {
+                text,
+                replay: false,
+                spoken: false,
+                pointer: None,
+            });
+            Ok::<(), String>(())
+        })
+        .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))
+    }
+}
+
+/// `freefall notes --json ...` through the brain's python.
+fn notes(op: store::NotesOp) -> Result<Vec<(String, String)>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let python = crate::host::brain_manager::find_python(&exe).ok_or("Notes need the bundled brain.")?;
+    let args = store::notes_args(op);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut out = String::new();
+    crate::host::brain_cli(&python, &args, &[], &crate::host::Cancel::new(), &mut |l| {
+        out.push_str(l);
+        out.push('\n');
+    })?;
+    store::parse_notes(out.trim())
+}
+
+/// The displays for the Display picker: "1" is the main one.
+fn displays() -> Vec<(String, String)> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    use windows::core::BOOL;
+    unsafe extern "system" fn count(_: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the address of the counter below, alive for the call.
+        unsafe { *(data.0 as *mut u32) += 1 };
+        BOOL(1)
+    }
+    let mut n = 0u32;
+    // SAFETY: the callback only bumps the local counter.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(count), LPARAM(&mut n as *mut u32 as isize));
+    }
+    (1..=n.max(1))
+        .map(|i| {
+            let label = if i == 1 {
+                "Display 1 (main)".to_string()
+            } else {
+                format!("Display {i}")
+            };
+            (i.to_string(), label)
+        })
+        .collect()
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Each handler either finishes or, when the state is busy (a modal
+    // loop inside another handler), posts its wake-up again.
+    let busy = |m: u32| wake(hwnd.0 as isize, m);
+    match msg {
+        WM_APP_HOST => {
+            if with_app(|a| a.on_host_events()).is_none() {
+                busy(msg);
+            }
+        }
+        WM_APP_KEYS => {
+            if with_app(|a| a.on_keys()).is_none() {
+                busy(msg);
+            }
+        }
+        WM_APP_VOICE => {
+            if with_app(|a| a.on_voice()).is_none() {
+                busy(msg);
+            }
+        }
+        WM_APP_OVERLAY => {
+            if with_app(|a| a.on_overlay()).is_none() {
+                busy(msg);
+            }
+        }
+        WM_APP_BRAIN => match with_app(|a| drain(&a.brain_q)) {
+            Some(answers) => {
+                for x in answers {
+                    with_app(|a| a.on_brain(x));
+                }
+                run_pending();
+            }
+            None => busy(msg),
+        },
+        WM_APP_CONSENT => match with_app(|a| drain(&a.consent_q)) {
+            Some(qs) => {
+                for q in qs {
+                    run_later(Later::Consent(q));
+                }
+            }
+            None => busy(msg),
+        },
+        WM_APP_BOX => {
+            if with_app(|a| a.on_box()).is_none() {
+                busy(msg);
+            }
+            run_pending();
+        }
+        WM_APP_TRAY => {
+            with_app(|a| a.on_tray(w, l));
+            run_pending();
+        }
+        WM_APP_LATER => run_pending(),
+        WM_HOTKEY => {
+            with_app(|a| a.on_hotkey(w));
+            run_pending();
+        }
+        WM_TIMER if w.0 == TIMER_TICK => {
+            with_app(|a| {
+                a.voice.tick();
+                if a.model.is_active() || a.model.confirm.is_some() {
+                    a.refresh();
+                }
+            });
+        }
+        WM_TIMER if w.0 == TIMER_SLOW => {
+            with_app(|a| a.on_slow_tick());
+        }
+        WM_COPYDATA => {
+            // SAFETY: the lparam of the WM_COPYDATA being handled.
+            if let Some(args) = unsafe { single_instance::read_copydata(l) }
+                && single_instance::reopen_action(&args) == single_instance::Reopen::OpenCommandBox
+            {
+                with_app(|a| {
+                    let anchor = a.tray.as_ref().and_then(|t| t.anchor_rect());
+                    if let Some(b) = a.cbox.as_mut() {
+                        b.open(&a.model, anchor);
+                    }
+                });
+            }
+            return LRESULT(1);
+        }
+        WM_SETTINGCHANGE => {
+            with_app(|a| {
+                let dark = theme::is_dark_taskbar();
+                if dark != a.dark {
+                    a.dark = dark;
+                    if let Some(t) = a.tray.as_mut() {
+                        t.set_dark(dark);
+                    }
+                }
+                if let Some(b) = a.cbox.as_mut() {
+                    b.set_palette(theme::current_palette());
+                }
+            });
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|a| {
+                if let Some(o) = a.overlay.as_mut() {
+                    let _ = o.refresh_monitors();
+                }
+            });
+        }
+        WM_DESTROY => {
+            // SAFETY: our own timers.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TICK);
+                let _ = KillTimer(Some(hwnd), TIMER_SLOW);
+                PostQuitMessage(0);
+            }
+        }
+        m if with_app(|a| a.taskbar_created == m).unwrap_or(false) => {
+            with_app(|a| {
+                if let Some(t) = a.tray.as_mut() {
+                    t.readd();
+                }
+            });
+        }
+        // SAFETY: the default handling for everything else.
+        _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+    LRESULT(0)
+}

@@ -23,6 +23,8 @@ pub mod shell;
 pub mod store;
 pub mod system;
 pub mod voice;
+#[cfg(windows)]
+mod win_app;
 
 /// The name sent in session.create.
 pub const CLIENT_NAME: &str = concat!(
@@ -57,15 +59,28 @@ pub fn parse_args(args: &[String]) -> Result<AppArgs, String> {
     Ok(a)
 }
 
-/// The app. Phase A: parses the arguments and builds the context; the UI
-/// loop is wired in phase B (P0) once the packages land.
+/// The app: the self-test (isolated, before anything that touches the
+/// desktop), then the tray app on Windows. Off Windows there is no UI and
+/// only the self-test runs.
 pub fn run(args: &[String]) -> i32 {
     let a = match parse_args(args) {
         Ok(a) => a,
         Err(_) => return 2,
     };
-    let _ctx = context::AppContext::new(a);
-    0
+    if let Some(dir) = &a.self_test {
+        return system::run_self_test(std::path::Path::new(dir));
+    }
+    let ctx = context::AppContext::new(a);
+    #[cfg(windows)]
+    {
+        win_app::run(ctx, args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+        eprintln!("freefall-app runs on Windows; use the freefall command elsewhere.");
+        1
+    }
 }
 
 #[cfg(test)]
