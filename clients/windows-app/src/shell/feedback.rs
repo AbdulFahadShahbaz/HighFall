@@ -223,9 +223,14 @@ impl Feedback {
         }
     }
 
-    /// The press stopped the running task instead of listening.
-    pub fn talk_stopped_task(&mut self) {
-        self.holding = true;
+    /// The microphone closed by itself while the keys were held (the
+    /// 120 s cap, or a stall cut it off): what it heard went to the brain,
+    /// so this is a release.
+    pub fn mic_closed(&mut self, now: u64) {
+        if self.stage == Some(Stage::Listening) {
+            self.level = 0.0;
+            self.set(Stage::Transcribing, TRANSCRIBING, now);
+        }
     }
 
     /// The talk keys came up (or the mic button closed).
@@ -415,10 +420,12 @@ impl Feedback {
                     self.fail(&short, now);
                 }
             }
-            HostEvent::Stopped { .. } if self.stage != Some(Stage::Listening) => {
-                if self.stage != Some(Stage::Failed) {
-                    self.set(Stage::Note, STOPPED, now);
-                }
+            // A stop also ends a recording under way (voice aborts it and
+            // sends nothing).
+            HostEvent::Stopped { by_user }
+                if self.stage != Some(Stage::Failed) && (self.stage.is_some() || *by_user) =>
+            {
+                self.set(Stage::Note, STOPPED, now);
             }
             HostEvent::TookOver => self.set(Stage::Note, TOOK_OVER, now),
             // The worker's answers to a talk that never reached the brain.
@@ -708,11 +715,38 @@ mod tests {
         f.submitted(&ConnStatus::Ready, None, 200);
         f.on_host_event(&label("Paused", None), false, 210);
         assert_eq!(text(&f), TOOK_OVER);
-        // The talk press that stops a task keeps the stop's line.
-        f.submitted(&ConnStatus::Ready, None, 300);
-        f.talk_stopped_task();
+        // A stop while the keys are down closes the microphone and sends
+        // nothing: the line says so, and the release does not transcribe.
+        f.talk_down(&ConnStatus::Ready, None, 300);
         f.on_host_event(&HostEvent::Stopped { by_user: true }, false, 310);
-        assert_eq!(text(&f), STOPPED);
+        assert_eq!((stage(&f), text(&f)), (Some(Stage::Note), STOPPED.into()));
+        f.mic_closed(320);
+        f.talk_up(330);
+        assert_eq!(stage(&f), Some(Stage::Note));
+    }
+
+    #[test]
+    fn the_cap_or_a_stall_closing_the_microphone_is_a_release() {
+        let mut f = Feedback::new();
+        f.talk_down(&ConnStatus::Ready, None, 0);
+        f.mic_closed(120_000);
+        assert_eq!((stage(&f), text(&f)), (Some(Stage::Transcribing), TRANSCRIBING.into()));
+        // The release after it changes nothing.
+        f.talk_up(121_000);
+        assert_eq!(stage(&f), Some(Stage::Transcribing));
+        // After a normal release the closing microphone changes nothing.
+        let mut f = Feedback::new();
+        f.talk_down(&ConnStatus::Ready, None, 0);
+        f.talk_up(500);
+        f.on_host_event(&task("active", "x"), false, 600);
+        f.mic_closed(610);
+        assert_eq!(stage(&f), Some(Stage::Thinking));
+        // A stall cut-off says why.
+        let mut f = Feedback::new();
+        f.talk_down(&ConnStatus::Ready, None, 0);
+        f.mic_closed(12_000);
+        f.voice_error("Microphone stopped: no sound", 12_000);
+        assert_eq!(text(&f), "Microphone stopped: no sound");
     }
 
     #[test]

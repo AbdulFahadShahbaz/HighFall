@@ -216,6 +216,8 @@ struct App {
     first_look_running: bool,
     /// What status.json says now (written again only on a change).
     status_written: Option<store::report::Readiness>,
+    /// The companion's last painting failure noted in app.log.
+    overlay_error: Option<String>,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -382,7 +384,9 @@ impl App {
         // The overlay first: the session's draw gate shares its drawings.
         let overlay_q: Rc<RefCell<VecDeque<HostCommand>>> = Rc::new(RefCell::new(VecDeque::new()));
         let q = overlay_q.clone();
-        let overlay = make_overlay(target, q, DrawShared::new(), &store.settings()).ok();
+        let made = make_overlay(target, q, DrawShared::new(), &store.settings());
+        let overlay_note = made.as_ref().err().cloned();
+        let overlay = made.ok();
         if let Some(o) = overlay.as_ref() {
             share_look(o, &store.settings());
         }
@@ -521,11 +525,20 @@ impl App {
             chatgpt: None,
             first_look_running: false,
             status_written: None,
+            overlay_error: None,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
         app.apply_visibility(&s);
         app.write_status();
+        app.diag(&match &overlay_note {
+            None => "companion overlay created".to_string(),
+            Some(e) => format!("companion overlay failed: {e} (failures go to balloons)"),
+        });
+        app.diag(match &hooks_note {
+            None => "keyboard hook started",
+            Some(_) => "keyboard hook not started",
+        });
         if let Some(e) = hooks_note {
             app.diag(&format!("keyboard hook failed: {e}"));
             app.notice(&format!(
@@ -713,7 +726,19 @@ impl App {
                 problems.push(format!("{id:?}: {e}"));
             }
         }
-        if let Some(Err(e)) = Hotkeys::register_talk(self.hwnd, talk) {
+        let talk_result = Hotkeys::register_talk(self.hwnd, talk);
+        self.diag(&format!(
+            "talk shortcut {}: {}",
+            talk.as_ref()
+                .map(crate::shell::display)
+                .unwrap_or_else(|| "none".into()),
+            match &talk_result {
+                Some(Ok(())) => "registered".to_string(),
+                Some(Err(e)) => e.clone(),
+                None => "off".to_string(),
+            }
+        ));
+        if let Some(Err(e)) = talk_result {
             problems.push(e);
         }
         // The hook must not take the talk chord for the user taking over.
@@ -885,6 +910,10 @@ impl App {
             match e {
                 VoiceEvent::Listening(on) => {
                     self.diag(if on { "microphone open" } else { "microphone closed" });
+                    if !on {
+                        // Closed by the cap or a stall while still held.
+                        self.model.feedback.mic_closed(now_ms);
+                    }
                     self.model.set_listening(on);
                     if let Some(o) = self.overlay.as_mut() {
                         o.set_mic_open(on);
@@ -1021,10 +1050,17 @@ impl App {
                 self.notice(&system::elevation::notice(None));
             }
         }
-        if let Some(o) = self.overlay.as_mut() {
-            for e in o.take_errors() {
-                let _ = e; // drawing errors go to the brain as acks
-            }
+        // Drawing errors go to the brain as acks; a companion that cannot
+        // paint is noted once per new reason.
+        let errors = self.overlay.as_mut().map(|o| o.take_errors()).unwrap_or_default();
+        if let Some(e) = errors.first()
+            && self.overlay_error.as_deref() != Some(e.as_str())
+        {
+            self.diag(&format!(
+                "companion overlay could not paint ({} times): {e}",
+                errors.len()
+            ));
+            self.overlay_error = Some(e.clone());
         }
     }
 

@@ -999,6 +999,33 @@ mod tests {
     }
 
     #[test]
+    fn the_listening_meter_lights_its_bars_with_the_level() {
+        let p = Palette::new(false, false, None, None);
+        let paint = |level: f32| {
+            let l = crate::overlay::pill::label_pill_with(
+                "Listening",
+                false,
+                Some(level),
+                (0.0, 0.0),
+                1.0,
+                None,
+                &BlockText,
+            )
+            .unwrap();
+            let mut c = Canvas::new(l.pill[2].ceil() as usize + 4, l.pill[3].ceil() as usize + 4);
+            paint_pill(&mut c, &l, &ctx(&p), None);
+            let m = l.meter.unwrap().0;
+            // The bottom row of the meter, where every bar is drawn.
+            let y = (m[1] + m[3] - 1.0) as usize;
+            ((m[0] as usize)..((m[0] + m[2]) as usize))
+                .map(|x| c.at(x, y))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(paint(0.0), paint(1.0), "a loud voice lights the bars");
+        assert_eq!(paint(0.0), paint(0.0));
+    }
+
+    #[test]
     fn a_full_screen_stroke_costs_its_length_not_its_area() {
         // 48 points zig-zagging across a 4K screen, smoothed as `stroke` is.
         let pts: Vec<(f64, f64)> = (0..48)
