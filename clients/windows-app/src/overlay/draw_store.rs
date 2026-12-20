@@ -99,7 +99,11 @@ impl DrawItem {
             return 1.0;
         }
         let u = (now_ms.saturating_sub(self.start_ms) as f64 / self.placed.draw_ms as f64).clamp(0.0, 1.0);
-        if matches!(self.placed.shape.as_str(), "pen" | "marker" | "stroke") { u } else { 1.0 - (1.0 - u).powi(3) }
+        if matches!(self.placed.shape.as_str(), "pen" | "marker" | "stroke") {
+            u
+        } else {
+            1.0 - (1.0 - u).powi(3)
+        }
     }
 
     pub fn gone(&self, now_ms: u64) -> bool {
@@ -178,7 +182,9 @@ impl DrawStore {
             return Ok(());
         }
         if keep && self.kept() >= MAX_KEPT {
-            return Err(format!("draw_limit: at most {MAX_KEPT} kept drawings; erase some first"));
+            return Err(format!(
+                "draw_limit: at most {MAX_KEPT} kept drawings; erase some first"
+            ));
         }
         if self.items.len() >= MAX_ON_SCREEN && self.items.iter().all(|i| i.keep) {
             return Err(format!("draw_limit: {MAX_ON_SCREEN} drawings on screen; clear first"));
@@ -211,7 +217,11 @@ impl DrawStore {
                 let keep = keep || arg_bool(&args, "keep");
                 self.check_add(id.as_deref(), keep)?;
                 let answer = placed.shape == "answer";
-                let until = if keep || answer { u64::MAX } else { now_ms + placed.draw_ms + LIFE_MS };
+                let until = if keep || answer {
+                    u64::MAX
+                } else {
+                    now_ms + placed.draw_ms + LIFE_MS
+                };
                 let item = DrawItem {
                     key: String::new(),
                     name: id.clone(),
@@ -258,7 +268,10 @@ impl DrawStore {
                 };
                 let (points, anchor) = if shape == "arrow" {
                     // Legacy ink arrows run from the rect's origin to its far corner.
-                    (vec![[rect[0], rect[1]], [rect[0] + rect[2], rect[1] + rect[3]]], [rect[0], rect[1]])
+                    (
+                        vec![[rect[0], rect[1]], [rect[0] + rect[2], rect[1] + rect[3]]],
+                        [rect[0], rect[1]],
+                    )
                 } else {
                     (vec![], [rect[0] + rect[2] / 2.0, rect[1] + rect[3]])
                 };
@@ -368,8 +381,9 @@ impl DrawStore {
 
     /// The window `hwnd` closed: its drawings go.
     pub fn window_gone(&mut self, hwnd: isize) -> Vec<DrawItem> {
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.items).into_iter().partition(|i| i.hwnd == Some(hwnd));
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|i| i.hwnd == Some(hwnd));
         self.items = keep;
         if !gone.is_empty() {
             self.generation += 1;
@@ -390,8 +404,9 @@ impl DrawStore {
         if !self.items.iter().any(|i| i.gone(now_ms)) {
             return vec![];
         }
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.items).into_iter().partition(|i| i.gone(now_ms));
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|i| i.gone(now_ms));
         self.items = keep;
         self.generation += 1;
         gone
@@ -401,8 +416,7 @@ impl DrawStore {
     /// at frame rate only then).
     pub fn animating(&self, now_ms: u64) -> bool {
         self.items.iter().any(|i| {
-            now_ms < i.start_ms + FADE_IN_MS + i.placed.draw_ms
-                || (i.until_ms != u64::MAX && now_ms >= i.until_ms)
+            now_ms < i.start_ms + FADE_IN_MS + i.placed.draw_ms || (i.until_ms != u64::MAX && now_ms >= i.until_ms)
         })
     }
 }
@@ -435,13 +449,17 @@ mod tests {
         let mut s = DrawStore::new();
         s.apply(add(Some("k1"), true, [0.0, 0.0, 5.0, 5.0], "a0"), 0).unwrap();
         for i in 1..24 {
-            s.apply(add(None, false, [i as f64 * 10.0, 0.0, 5.0, 5.0], &format!("a{i}")), i).unwrap();
+            s.apply(add(None, false, [i as f64 * 10.0, 0.0, 5.0, 5.0], &format!("a{i}")), i)
+                .unwrap();
         }
         assert_eq!(s.len(), 24);
         let oldest_unkept = s.items()[1].key.clone();
         s.apply(add(None, false, [0.0, 100.0, 5.0, 5.0], "new"), 30).unwrap();
         assert_eq!(s.len(), 24);
-        assert!(s.items().iter().all(|i| i.key != oldest_unkept), "oldest unkept evicted");
+        assert!(
+            s.items().iter().all(|i| i.key != oldest_unkept),
+            "oldest unkept evicted"
+        );
         assert_eq!(s.items()[0].name.as_deref(), Some("k1"), "the kept one stays");
     }
 
@@ -449,7 +467,8 @@ mod tests {
     fn at_most_8_kept() {
         let mut s = DrawStore::new();
         for i in 0..8 {
-            s.apply(add(Some(&format!("k{i}")), true, [0.0; 4], &format!("x{i}")), 0).unwrap();
+            s.apply(add(Some(&format!("k{i}")), true, [0.0; 4], &format!("x{i}")), 0)
+                .unwrap();
         }
         let e = s.apply(add(Some("k9"), true, [0.0; 4], "x9"), 0).unwrap_err();
         assert!(e.starts_with("draw_limit"), "{e}");
@@ -468,7 +487,8 @@ mod tests {
         // Kept items cannot exceed 8, so fill with 8 kept + 16 unkept, then
         // the store still evicts unkept: never refused for on-screen count.
         for i in 0..8 {
-            s.apply(add(Some(&format!("k{i}")), true, [0.0; 4], &format!("k{i}")), 0).unwrap();
+            s.apply(add(Some(&format!("k{i}")), true, [0.0; 4], &format!("k{i}")), 0)
+                .unwrap();
         }
         for i in 0..30 {
             s.apply(add(None, false, [0.0; 4], &format!("u{i}")), 0).unwrap();
@@ -481,7 +501,8 @@ mod tests {
     fn erase_by_id_or_rect_and_clear() {
         let mut s = DrawStore::new();
         s.apply(add(Some("a"), false, [0.0, 0.0, 10.0, 10.0], "1"), 0).unwrap();
-        s.apply(add(Some("b"), false, [100.0, 100.0, 10.0, 10.0], "2"), 0).unwrap();
+        s.apply(add(Some("b"), false, [100.0, 100.0, 10.0, 10.0], "2"), 0)
+            .unwrap();
         s.apply(add(None, false, [200.0, 200.0, 10.0, 10.0], "3"), 0).unwrap();
         s.apply(
             DrawOp::Erase {
@@ -521,7 +542,8 @@ mod tests {
     #[test]
     fn the_hit_band_is_12_px() {
         let mut s = DrawStore::new();
-        s.apply(add(Some("box"), false, [100.0, 100.0, 200.0, 100.0], "1"), 0).unwrap();
+        s.apply(add(Some("box"), false, [100.0, 100.0, 200.0, 100.0], "1"), 0)
+            .unwrap();
         let key = s.items()[0].key.clone();
         assert_eq!(s.hit((100.0, 150.0)), Some(key.clone()), "on the edge");
         assert_eq!(s.hit((88.0, 150.0)), Some(key.clone()), "12 px out");

@@ -43,7 +43,11 @@ pub fn countdown_s(cap_s: u32, brain_s: u32) -> u32 {
 impl ConfirmLogic {
     pub fn new(p: &ConfirmPrompt, cap_s: u32, now_ms: u64) -> Self {
         let total = countdown_s(cap_s, p.countdown_s) as u64 * 1000;
-        let hard = if p.countdown_s == 0 { total } else { (p.countdown_s as u64 * 1000).max(total) };
+        let hard = if p.countdown_s == 0 {
+            total
+        } else {
+            (p.countdown_s as u64 * 1000).max(total)
+        };
         ConfirmLogic {
             confirm_id: p.confirm_id.clone(),
             cmd_id: p.cmd_id.clone(),
@@ -118,7 +122,11 @@ impl ConfirmLogic {
 
     /// 0-1 of the countdown left (the pill's ring).
     pub fn fraction_left(&self, now_ms: u64) -> f64 {
-        if self.total_ms == 0 { 0.0 } else { self.remaining_ms(now_ms) as f64 / self.total_ms as f64 }
+        if self.total_ms == 0 {
+            0.0
+        } else {
+            self.remaining_ms(now_ms) as f64 / self.total_ms as f64
+        }
     }
 
     /// The time ran out: `Some(false)` once (time-out means no).

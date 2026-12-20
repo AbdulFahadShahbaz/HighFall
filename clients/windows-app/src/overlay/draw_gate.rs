@@ -245,8 +245,16 @@ pub fn edge_point(r: [f64; 4], p: (f64, f64), c: (f64, f64)) -> (f64, f64) {
     if dx == 0.0 && dy == 0.0 {
         return c;
     }
-    let tx = if dx == 0.0 { f64::INFINITY } else { (r[2] / 2.0) / dx.abs() };
-    let ty = if dy == 0.0 { f64::INFINITY } else { (r[3] / 2.0) / dy.abs() };
+    let tx = if dx == 0.0 {
+        f64::INFINITY
+    } else {
+        (r[2] / 2.0) / dx.abs()
+    };
+    let ty = if dy == 0.0 {
+        f64::INFINITY
+    } else {
+        (r[3] / 2.0) / dy.abs()
+    };
     let t = tx.min(ty).min(1.0);
     (c.0 + dx * t, c.1 + dy * t)
 }
@@ -340,7 +348,11 @@ pub fn parse_point(
     element: Option<[f64; 4]>,
 ) -> Result<(GlobalPoint, Option<String>), String> {
     let toks = tokens(line.trim().get(5..).unwrap_or(""))?;
-    let label = toks.iter().find(|t| quoted(t)).map(|t| unquote(t)).filter(|t| !t.trim().is_empty());
+    let label = toks
+        .iter()
+        .find(|t| quoted(t))
+        .map(|t| unquote(t))
+        .filter(|t| !t.trim().is_empty());
     if let Some(el) = element {
         return Ok((
             GlobalPoint {
@@ -350,7 +362,10 @@ pub fn parse_point(
             label,
         ));
     }
-    let nums: Vec<i64> = toks.iter().map_while(|t| t.parse::<f64>().ok().map(|v| v.round() as i64)).collect();
+    let nums: Vec<i64> = toks
+        .iter()
+        .map_while(|t| t.parse::<f64>().ok().map(|v| v.round() as i64))
+        .collect();
     if nums.len() != 2 {
         return Err("bad_command: point needs X Y or #N".into());
     }
@@ -361,7 +376,11 @@ pub fn parse_point(
 /// One draw line -> its base verb and args (frame pixels), with the brain's
 /// grammar. Err: `bad_command: ...`.
 #[cfg(feature = "draw-lines")]
-pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Result<(String, Map<String, Value>), String> {
+pub fn parse_draw(
+    line: &str,
+    frame: [u32; 2],
+    element: Option<[f64; 4]>,
+) -> Result<(String, Map<String, Value>), String> {
     use freefall_lines::commands::{Bounds, Elements, Parsed};
     use freefall_lines::draw;
     let line = line.trim();
@@ -376,7 +395,9 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
     let elements = match (n, element) {
         (Some(n), Some(r)) => Some(Elements {
             table: json!("frame"),
-            items: [(n, json!({"x": r[0], "y": r[1], "w": r[2], "h": r[3]}))].into_iter().collect(),
+            items: [(n, json!({"x": r[0], "y": r[1], "w": r[2], "h": r[3]}))]
+                .into_iter()
+                .collect(),
         }),
         _ => None,
     };
@@ -394,10 +415,14 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
 /// Without the brain's grammar (`--no-default-features`): the four v1 ink
 /// lines and the simple shapes, checked here.
 #[cfg(not(feature = "draw-lines"))]
-pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Result<(String, Map<String, Value>), String> {
+pub fn parse_draw(
+    line: &str,
+    frame: [u32; 2],
+    element: Option<[f64; 4]>,
+) -> Result<(String, Map<String, Value>), String> {
     const COLORS: &[&str] = &[
-        "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray",
-        "white", "black",
+        "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown",
+        "gray", "white", "black",
     ];
     let line = line.trim();
     let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -407,7 +432,10 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
     let mut a = Map::new();
     let mut i = 0;
     if verb == "step" {
-        let k: i64 = toks.first().and_then(|t| t.parse().ok()).ok_or("bad_command: step needs K X Y or K #N")?;
+        let k: i64 = toks
+            .first()
+            .and_then(|t| t.parse().ok())
+            .ok_or("bad_command: step needs K X Y or K #N")?;
         if !(1..=99).contains(&k) {
             return Err("bad_command: step number must be 1-99".into());
         }
@@ -429,7 +457,11 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
     }
     for t in &toks[i..] {
         if quoted(t) {
-            let key = if matches!(verb.as_str(), "label" | "card" | "text" | "answer") { "text" } else { "label" };
+            let key = if matches!(verb.as_str(), "label" | "card" | "text" | "answer") {
+                "text"
+            } else {
+                "label"
+            };
             a.insert(key.into(), json!(unquote(t)));
         } else if let Some(id) = t.strip_prefix('@') {
             a.insert("id".into(), json!(id));
@@ -446,7 +478,13 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
         }
     }
     let inside = |x: i64, y: i64| x >= 0 && y >= 0 && x < frame[0] as i64 && y < frame[1] as i64;
-    let need = |n: usize, msg: &str| if nums.len() == n || a.contains_key("el") { Ok(()) } else { Err(format!("bad_command: {msg}")) };
+    let need = |n: usize, msg: &str| {
+        if nums.len() == n || a.contains_key("el") {
+            Ok(())
+        } else {
+            Err(format!("bad_command: {msg}"))
+        }
+    };
     match verb.as_str() {
         "box" | "highlight" | "ellipse" | "erase" => {
             if verb == "erase" && nums.is_empty() && a.contains_key("id") {
@@ -491,7 +529,11 @@ pub fn parse_draw(line: &str, frame: [u32; 2], element: Option<[f64; 4]>) -> Res
                 return Err(format!("bad_command: {verb} needs X Y"));
             }
         }
-        other => return Err(format!("bad_command: {other} needs the draw grammar (draw-lines feature)")),
+        other => {
+            return Err(format!(
+                "bad_command: {other} needs the draw grammar (draw-lines feature)"
+            ));
+        }
     }
     Ok((verb, a))
 }
@@ -570,8 +612,15 @@ impl DrawGate {
         }
         placed.draw_ms = draw_ms(&shape, &placed.pts(), num(&args, "speed"));
         placed.key = format!("g{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
-        let centre = (placed.rect[0] + placed.rect[2] / 2.0, placed.rect[1] + placed.rect[3] / 2.0);
-        let hwnd = if free_answer { None } else { self.window_at.as_ref().and_then(|f| f(centre)) };
+        let centre = (
+            placed.rect[0] + placed.rect[2] / 2.0,
+            placed.rect[1] + placed.rect[3] / 2.0,
+        );
+        let hwnd = if free_answer {
+            None
+        } else {
+            self.window_at.as_ref().and_then(|f| f(centre))
+        };
         let keep = args.get("keep").and_then(Value::as_bool).unwrap_or(false);
         let rect = placed.rect;
         let op = DrawOp::Add {
@@ -673,12 +722,23 @@ mod tests {
     fn the_legacy_lines_are_drawn() {
         let (mut g, rx, shared) = gate();
         let m = mapping();
-        assert_eq!(g.line("circle", "circle 100 100 20", &m, None, Mode::Guide), Ok("overlay"));
-        assert_eq!(g.line("arrow", "arrow 10 10 200 200", &m, None, Mode::Guide), Ok("overlay"));
-        assert_eq!(g.line("highlight", "highlight 10 10 50 20", &m, None, Mode::Guide), Ok("overlay"));
+        assert_eq!(
+            g.line("circle", "circle 100 100 20", &m, None, Mode::Guide),
+            Ok("overlay")
+        );
+        assert_eq!(
+            g.line("arrow", "arrow 10 10 200 200", &m, None, Mode::Guide),
+            Ok("overlay")
+        );
+        assert_eq!(
+            g.line("highlight", "highlight 10 10 50 20", &m, None, Mode::Guide),
+            Ok("overlay")
+        );
         assert_eq!(shared.store().len(), 3);
         let first = rx.try_recv().unwrap();
-        let HostEvent::Draw(DrawOp::Add { verb, rect, args, .. }) = first else { panic!("{first:?}") };
+        let HostEvent::Draw(DrawOp::Add { verb, rect, args, .. }) = first else {
+            panic!("{first:?}")
+        };
         assert_eq!(verb, "circle");
         assert_eq!(rect, [261.0, 211.0, 80.0, 80.0], "centre (301, 251), radius 40");
         assert_eq!(args["key"], "g1");
@@ -691,9 +751,13 @@ mod tests {
     fn bad_and_unknown_lines_are_refused() {
         let (mut g, _rx, shared) = gate();
         let m = mapping();
-        let e = g.line("circle", "circle 5000 10 20", &m, None, Mode::DryRun).unwrap_err();
+        let e = g
+            .line("circle", "circle 5000 10 20", &m, None, Mode::DryRun)
+            .unwrap_err();
         assert!(e.starts_with("bad_command"), "{e}");
-        let e = g.line("frobnicate", "frobnicate 1 2", &m, None, Mode::DryRun).unwrap_err();
+        let e = g
+            .line("frobnicate", "frobnicate 1 2", &m, None, Mode::DryRun)
+            .unwrap_err();
         assert!(e.starts_with("bad_command"), "{e}");
         let e = g.line("box", "box 1 2", &m, None, Mode::DryRun).unwrap_err();
         assert!(e.starts_with("bad_command"), "{e}");
@@ -704,7 +768,10 @@ mod tests {
     fn paused_drawing_is_refused() {
         let (mut g, _rx, shared) = gate();
         shared.set_paused(true);
-        assert_eq!(g.line("box", "box 1 2 3 4", &mapping(), None, Mode::Guide), Err(PAUSED.to_string()));
+        assert_eq!(
+            g.line("box", "box 1 2 3 4", &mapping(), None, Mode::Guide),
+            Err(PAUSED.to_string())
+        );
         let e = g.line("point", "point 1 2", &mapping(), None, Mode::Guide).unwrap_err();
         assert!(e.starts_with("draw_paused"));
         shared.set_paused(false);
@@ -715,8 +782,12 @@ mod tests {
     fn password_fields_are_never_drawn_over() {
         let (g, _rx, shared) = gate();
         // A password field at global (100..300, 50..100).
-        let mut g = g.with_secure_check(Box::new(|r| super::super::hit_test::intersects(r, [100.0, 50.0, 200.0, 50.0])));
-        let e = g.line("box", "box 0 0 10 10", &mapping(), None, Mode::Guide).unwrap_err();
+        let mut g = g.with_secure_check(Box::new(|r| {
+            super::super::hit_test::intersects(r, [100.0, 50.0, 200.0, 50.0])
+        }));
+        let e = g
+            .line("box", "box 0 0 10 10", &mapping(), None, Mode::Guide)
+            .unwrap_err();
         assert_eq!(e, SECURE);
         assert!(g.line("box", "box 0 100 10 10", &mapping(), None, Mode::Guide).is_ok());
         assert_eq!(shared.store().len(), 1);
@@ -727,24 +798,41 @@ mod tests {
         let (mut g, _rx, _shared) = gate();
         let m = mapping();
         for i in 0..8 {
-            g.line("box", &format!("box {i} 0 5 5 @k{i} keep"), &m, None, Mode::Guide).unwrap();
+            g.line("box", &format!("box {i} 0 5 5 @k{i} keep"), &m, None, Mode::Guide)
+                .unwrap();
         }
-        let e = g.line("box", "box 50 50 5 5 @k9 keep", &m, None, Mode::Guide).unwrap_err();
+        let e = g
+            .line("box", "box 50 50 5 5 @k9 keep", &m, None, Mode::Guide)
+            .unwrap_err();
         assert!(e.starts_with("draw_limit"), "{e}");
     }
 
     #[test]
     fn points_fly_the_companion() {
         let (mut g, rx, shared) = gate();
-        assert_eq!(g.line("point", "point 0 0 \"Here\"", &mapping(), None, Mode::Guide), Ok("overlay"));
-        let HostEvent::Draw(DrawOp::Point { at, label, hold_ms }) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(
+            g.line("point", "point 0 0 \"Here\"", &mapping(), None, Mode::Guide),
+            Ok("overlay")
+        );
+        let HostEvent::Draw(DrawOp::Point { at, label, hold_ms }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
         assert_eq!((at.x, at.y), (101.0, 51.0));
         assert_eq!(label.as_deref(), Some("Here"));
         assert_eq!(hold_ms, POINT_HOLD_MS);
         assert!(shared.store().is_empty(), "a point stores nothing");
         // On an element: its centre.
-        g.line("point", "point #3", &mapping(), Some([0.0, 0.0, 10.0, 10.0]), Mode::Guide).unwrap();
-        let HostEvent::Draw(DrawOp::Point { at, .. }) = rx.try_recv().unwrap() else { panic!() };
+        g.line(
+            "point",
+            "point #3",
+            &mapping(),
+            Some([0.0, 0.0, 10.0, 10.0]),
+            Mode::Guide,
+        )
+        .unwrap();
+        let HostEvent::Draw(DrawOp::Point { at, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
         assert_eq!((at.x, at.y), (110.0, 60.0));
         assert!(g.line("point", "point 5000 1", &mapping(), None, Mode::Guide).is_err());
     }
@@ -754,8 +842,20 @@ mod tests {
         let (g, rx, shared) = gate();
         let mut g = g.with_window_at(Box::new(|_| Some(4242)));
         let m = mapping();
-        g.line("box", "box #3 \"Save\" @save", &m, Some([10.0, 10.0, 20.0, 10.0]), Mode::Guide).unwrap();
-        let HostEvent::Draw(DrawOp::Add { rect, anchor, id, args, .. }) = rx.try_recv().unwrap() else { panic!() };
+        g.line(
+            "box",
+            "box #3 \"Save\" @save",
+            &m,
+            Some([10.0, 10.0, 20.0, 10.0]),
+            Mode::Guide,
+        )
+        .unwrap();
+        let HostEvent::Draw(DrawOp::Add {
+            rect, anchor, id, args, ..
+        }) = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
         assert_eq!(rect, [116.0, 66.0, 48.0, 28.0], "4 px outside the element");
         assert_eq!(anchor.unwrap().hwnd, 4242);
         assert_eq!(id.as_deref(), Some("save"));
@@ -770,8 +870,11 @@ mod tests {
     #[test]
     fn a_free_answer_goes_by_the_pointer() {
         let (mut g, rx, _shared) = gate();
-        g.line("answer", "answer \"It is on the left\"", &mapping(), None, Mode::Guide).unwrap();
-        let HostEvent::Draw(DrawOp::Add { args, .. }) = rx.try_recv().unwrap() else { panic!() };
+        g.line("answer", "answer \"It is on the left\"", &mapping(), None, Mode::Guide)
+            .unwrap();
+        let HostEvent::Draw(DrawOp::Add { args, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
         assert_eq!(args["anchor"], json!([29.0, 30.0]));
         assert_eq!(args["text"], "It is on the left");
     }

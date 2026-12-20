@@ -135,7 +135,11 @@ impl Bubble {
             return 1.0;
         }
         let f = self.fade_start();
-        if (now_ms as f64) < f { 1.0 } else { (1.0 - (now_ms as f64 - f) / 400.0).max(0.0) }
+        if (now_ms as f64) < f {
+            1.0
+        } else {
+            (1.0 - (now_ms as f64 - f) / 400.0).max(0.0)
+        }
     }
 
     pub fn expired(&self, now_ms: u64) -> bool {
@@ -175,6 +179,9 @@ pub struct Frame2D {
     pub moving: bool,
 }
 
+/// An ink trace: points, start and duration (ms).
+type Trace = (Vec<(f64, f64)>, u64, u64);
+
 #[derive(Clone, Debug)]
 pub struct BuddyModel {
     pub state: BuddyState,
@@ -194,7 +201,7 @@ pub struct BuddyModel {
     flight_ripples: bool,
     previewing: bool,
     hold_until: Option<u64>,
-    trace: Option<(Vec<(f64, f64)>, u64, u64)>,
+    trace: Option<Trace>,
     last_state_change: u64,
     error_start: Option<u64>,
     state_reset: Option<u64>,
@@ -238,7 +245,10 @@ impl BuddyModel {
     }
 
     fn rest(&self, cursor: (f64, f64)) -> (f64, f64) {
-        (cursor.0 + REST_OFFSET.0 * self.dpi_scale, cursor.1 + REST_OFFSET.1 * self.dpi_scale)
+        (
+            cursor.0 + REST_OFFSET.0 * self.dpi_scale,
+            cursor.1 + REST_OFFSET.1 * self.dpi_scale,
+        )
     }
 
     pub fn tip(&self) -> (f64, f64) {
@@ -403,8 +413,16 @@ impl BuddyModel {
             self.flight = None;
             let (pts, start, dur) = self.trace.clone().unwrap_or_default();
             let done = now_ms >= start + dur;
-            let u = if dur == 0 { 1.0 } else { (now_ms - start) as f64 / dur as f64 };
-            self.tip = if done { *pts.last().unwrap_or(&self.tip) } else { polyline_point(&pts, u).unwrap_or(self.tip) };
+            let u = if dur == 0 {
+                1.0
+            } else {
+                (now_ms - start) as f64 / dur as f64
+            };
+            self.tip = if done {
+                *pts.last().unwrap_or(&self.tip)
+            } else {
+                polyline_point(&pts, u).unwrap_or(self.tip)
+            };
             if done {
                 self.trace = None;
             }
@@ -454,15 +472,13 @@ impl BuddyModel {
             self.hold_until = None;
             self.velocity = (0.0, 0.0);
         }
-        let breath = if !self.reduce_motion
-            && self.flight.is_none()
-            && now_ms.saturating_sub(self.last_state_change) > 2_000
-        {
-            let t = (now_ms - self.last_state_change - 2_000) as f64;
-            (1.0 - (2.0 * std::f64::consts::PI * t / BREATH_PERIOD_MS).cos()) / 2.0
-        } else {
-            0.0
-        };
+        let breath =
+            if !self.reduce_motion && self.flight.is_none() && now_ms.saturating_sub(self.last_state_change) > 2_000 {
+                let t = (now_ms - self.last_state_change - 2_000) as f64;
+                (1.0 - (2.0 * std::f64::consts::PI * t / BREATH_PERIOD_MS).cos()) / 2.0
+            } else {
+                0.0
+            };
         let shake = match self.error_start {
             Some(e) if !self.reduce_motion && now_ms.saturating_sub(e) < 400 => {
                 let u = (now_ms - e) as f64 / 400.0;
@@ -562,7 +578,10 @@ mod tests {
         b.tick(4_001, (0.0, 0.0));
         assert_eq!(b.state, BuddyState::Idle);
         b.took_over();
-        assert_eq!((b.state, b.label_text.as_str()), (BuddyState::Paused, "Paused, you took over"));
+        assert_eq!(
+            (b.state, b.label_text.as_str()),
+            (BuddyState::Paused, "Paused, you took over")
+        );
     }
 
     #[test]
@@ -594,7 +613,11 @@ mod tests {
         for t in 0..200 {
             last = b.tick(5_048 + t * 16, (0.0, 0.0));
         }
-        assert!((last.tip.0 - 24.0).abs() < 1.0 && (last.tip.1 - 20.0).abs() < 1.0, "{:?}", last.tip);
+        assert!(
+            (last.tip.0 - 24.0).abs() < 1.0 && (last.tip.1 - 20.0).abs() < 1.0,
+            "{:?}",
+            last.tip
+        );
     }
 
     #[test]

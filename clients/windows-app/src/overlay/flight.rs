@@ -11,7 +11,11 @@ pub fn speed_factor(cursor_speed: &str) -> f64 {
         "fast" => 1.6,
         "normal" | "" => 1.0,
         // A number is a factor itself (an advanced setting), kept sane.
-        other => other.parse::<f64>().ok().filter(|f| f.is_finite()).map_or(1.0, |f| f.clamp(0.25, 4.0)),
+        other => other
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map_or(1.0, |f| f.clamp(0.25, 4.0)),
     }
 }
 
@@ -19,7 +23,11 @@ pub fn speed_factor(cursor_speed: &str) -> f64 {
 /// (900 px/s), divided by `speed_factor`.
 pub fn flight_ms(dist: f64, speed_factor: f64) -> u32 {
     let base = (dist.abs() / 900.0).clamp(0.55, 1.2);
-    let f = if speed_factor.is_finite() && speed_factor > 0.0 { speed_factor } else { 1.0 };
+    let f = if speed_factor.is_finite() && speed_factor > 0.0 {
+        speed_factor
+    } else {
+        1.0
+    };
     (base / f * 1000.0).round() as u32
 }
 
@@ -33,7 +41,11 @@ pub const TRAIL_SAMPLES: usize = 12;
 pub const TRAIL_STEP_MS: f64 = 22.0;
 
 pub fn ease_in_out_cubic(u: f64) -> f64 {
-    if u < 0.5 { 4.0 * u * u * u } else { 1.0 - (-2.0 * u + 2.0).powi(3) / 2.0 }
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) / 2.0
+    }
 }
 
 /// The control point of the arc from `s` to `t`: off the midpoint along the

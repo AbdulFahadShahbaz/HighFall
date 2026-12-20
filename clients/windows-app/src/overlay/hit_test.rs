@@ -33,7 +33,11 @@ pub fn bounding(pts: &[(f64, f64)]) -> Option<[f64; 4]> {
 pub fn dist_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
-    let t = if len2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    };
     let (qx, qy) = (a.0 + t * dx, a.1 + t * dy);
     (p.0 - qx).hypot(p.1 - qy)
 }
@@ -42,7 +46,10 @@ pub fn dist_to_polyline(p: (f64, f64), pts: &[(f64, f64)]) -> f64 {
     match pts {
         [] => f64::INFINITY,
         [one] => (p.0 - one.0).hypot(p.1 - one.1),
-        _ => pts.windows(2).map(|w| dist_to_segment(p, w[0], w[1])).fold(f64::INFINITY, f64::min),
+        _ => pts
+            .windows(2)
+            .map(|w| dist_to_segment(p, w[0], w[1]))
+            .fold(f64::INFINITY, f64::min),
     }
 }
 
