@@ -211,6 +211,12 @@ impl Voice {
         self.live.is_on()
     }
 
+    /// The provider Live streams to while on (see
+    /// [`LiveController::current_provider`]).
+    pub fn live_provider(&self) -> Option<String> {
+        self.live.current_provider().map(str::to_string)
+    }
+
     /// A talk-chord edge, Esc, or a tick.
     pub fn on_talk(&mut self, i: TalkInput) -> Result<(), String> {
         let now = self.clock.now_ms();

@@ -156,6 +156,13 @@ pub fn live_provider(setting: &str) -> String {
     }
 }
 
+/// The Live model the disclosure names while Live is on: the one Live was
+/// started with (`running`), else the setting's. A live_provider change
+/// while Live runs moves nothing until Live is turned on again.
+pub fn shown_live_provider(running: Option<&str>, setting: &str) -> String {
+    running.map_or_else(|| live_provider(setting), live_provider)
+}
+
 /// Everyone who receives data while Live is on: the session's recipients
 /// plus the Live model's company (Mac `recipients(includeLive: true)`).
 pub fn live_recipients(session: &[String], live_spec: &str) -> Vec<String> {
@@ -237,6 +244,13 @@ mod tests {
     #[test]
     fn live_names_its_company_and_asks_when_it_is_new() {
         assert_eq!(live_provider(""), LIVE_DEFAULT);
+        // While Live runs, the disclosure names the company it streams to,
+        // not a setting changed since.
+        assert_eq!(
+            shown_live_provider(Some("gemini-live:gemini-live-1"), "openai-realtime"),
+            "gemini-live:gemini-live-1"
+        );
+        assert_eq!(shown_live_provider(None, "openai-realtime"), "openai-realtime");
         assert_eq!(
             live_provider("  openai-realtime:gpt-realtime "),
             "openai-realtime:gpt-realtime"

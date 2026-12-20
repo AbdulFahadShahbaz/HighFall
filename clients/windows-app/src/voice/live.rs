@@ -59,6 +59,13 @@ impl LiveController {
         self.fps
     }
 
+    /// The provider live.start carried while Live is on: the company that
+    /// actually receives the screen and the microphone. A settings change
+    /// does not move it (a reconnect sends live.start with it again).
+    pub fn current_provider(&self) -> Option<&str> {
+        self.provider.as_deref().filter(|_| self.on)
+    }
+
     /// The live provider the app sends ("" in settings: the brain's default).
     pub fn provider(setting: &str) -> Option<String> {
         let t = setting.trim();
@@ -191,6 +198,21 @@ mod tests {
             audio_rate: Some(24_000),
             error: error.map(String::from),
         }
+    }
+
+    #[test]
+    fn the_running_provider_is_the_one_live_started_with() {
+        let mut l = LiveController::new();
+        assert_eq!(l.current_provider(), None);
+        l.start("gemini-live:gemini-live-1", true, false).unwrap();
+        assert_eq!(l.current_provider(), Some("gemini-live:gemini-live-1"));
+        // A reconnect (a settings change restarts the brain) sends the same.
+        assert!(matches!(
+            &l.on_session(false)[..],
+            [LiveAction::Send(HostCommand::LiveStart { provider: Some(p), .. })] if p == "gemini-live:gemini-live-1"
+        ));
+        l.stop();
+        assert_eq!(l.current_provider(), None, "off: nobody receives");
     }
 
     #[test]

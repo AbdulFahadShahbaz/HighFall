@@ -1437,7 +1437,10 @@ impl App {
             .unwrap_or_default();
         // While Live is on, its model's company receives data too.
         if self.model.live {
-            let spec = crate::host::consent_bridge::live_provider(&self.settings().live_provider);
+            // The company Live actually streams to, not a changed setting.
+            let running = self.voice.live_provider();
+            let spec =
+                crate::host::consent_bridge::shown_live_provider(running.as_deref(), &self.settings().live_provider);
             recipients = crate::host::consent_bridge::live_recipients(&recipients, &spec);
         }
         let tip = self.model.tooltip(&recipients);
