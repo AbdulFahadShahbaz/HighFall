@@ -81,6 +81,9 @@ const NAMED: &[(&str, &str)] = &[
     ("missing_key", "The model needs a key"),
     ("dry_run_only", "This model only plans (dry run)"),
     ("bad_event", "Insert did not run"),
+    // The brain's planner cannot start (the ChatGPT plan not signed in, no
+    // Codex CLI): the card and the box keep the brain's own words.
+    ("provider", "The model is not ready"),
 ];
 
 fn model_problem(lower: &str) -> Option<(&'static str, &'static str)> {
@@ -148,6 +151,16 @@ pub fn notice_for_error(code: &str, message: &str) -> Option<String> {
 /// Error codes that open the model offer card (F23).
 pub fn opens_offer(code: &str) -> bool {
     matches!(code, "missing_key" | "dry_run_only")
+}
+
+/// Error codes after which the mode may be why nothing happened (a
+/// refusal or a task that could not get there): in Background the card
+/// offers Drive (the Start menu, Windows keys and other apps need it).
+pub fn mode_may_be_why(code: &str) -> bool {
+    matches!(
+        code,
+        "no_target_app" | "off_target_app" | "background_focus" | "bad_command" | "instant" | "stuck" | "max_turns"
+    )
 }
 
 /// Error codes that end an Insert (the answer card says it did not run).
@@ -297,6 +310,11 @@ mod tests {
             assert_eq!(notice_for_error(code, msg).as_deref(), *want, "{code}");
         }
         assert!(opens_offer("missing_key") && opens_offer("dry_run_only") && !opens_offer("audio"));
+        assert!(mode_may_be_why("no_target_app") && mode_may_be_why("stuck") && !mode_may_be_why("audio"));
+        let long = "The ChatGPT plan is not ready: the Codex CLI is not signed in. Run `codex login` in a terminal.";
+        let n = error("provider", long);
+        assert_eq!(n.short, "The model is not ready");
+        assert_eq!(n.full, long, "the card keeps the brain's words");
         assert!(ends_insert("insert") && ends_insert("bad_event") && !ends_insert("audio"));
     }
 

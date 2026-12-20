@@ -25,6 +25,13 @@ pub const ID_CHECK_UPDATES: u16 = 1001;
 pub const ID_ROLLBACK: u16 = 1002;
 pub const ID_SETTINGS: u16 = 1003;
 pub const ID_QUIT: u16 = 1004;
+pub const ID_OPEN_BOX: u16 = 1005;
+pub const ID_RETRY: u16 = 1006;
+pub const ID_DRIVE: u16 = 1007;
+/// The status lines (greyed, never chosen).
+pub const ID_INFO: u16 = 1100;
+/// The longest status line, in UTF-16 units.
+pub const INFO_MAX: usize = 90;
 
 /// What a tray callback means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +106,110 @@ pub fn menu(updates: Option<(&str, bool)>, rollback: Option<&str>) -> Vec<MenuIt
         text: "Quit Freefall".into(),
         enabled: true,
     });
+    m
+}
+
+/// What the menu's top says: the connection, the model, the mode and the
+/// problem, if any, so the tray always shows whether Freefall works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuStatus {
+    pub connection: String,
+    pub model: String,
+    pub mode: String,
+    pub problem: Option<String>,
+    /// "Start the brain again" (a brain or model problem).
+    pub retry: bool,
+    /// "Switch to Drive…" (any other mode).
+    pub drive: bool,
+}
+
+/// The status as the menu shows it, from the app model and the provider
+/// and model names.
+pub fn menu_status(m: &super::AppModel, provider: &str, model: &str) -> MenuStatus {
+    use super::modes;
+    use crate::contracts::{ConnStatus, Mode};
+    let connection = match &m.status {
+        ConnStatus::Ready => match m.display_activity() {
+            super::app_model::Activity::Idle => "Connected to the brain".to_string(),
+            a => format!("Connected to the brain: {}", a.word()),
+        },
+        ConnStatus::Connecting => "Connecting to the brain…".into(),
+        ConnStatus::Unreachable(why) if !why.trim().is_empty() => format!("Brain not running: {}", why.trim()),
+        ConnStatus::Unreachable(_) => "Brain not running".into(),
+        ConnStatus::Off if m.blocked.is_some() => "Not connected: pick an app first".into(),
+        ConnStatus::Off => "Not connected".into(),
+    };
+    let model_name = model.trim();
+    let model = match (provider.trim(), model_name) {
+        ("", _) => "Model: none picked".to_string(),
+        (p, "" | "default") => format!("Model: {p}"),
+        (p, name) => format!("Model: {p} ({name})"),
+    };
+    let what = match (m.mode, &m.share) {
+        (Mode::DryRun, _) => "plans only, nothing is clicked",
+        (Mode::Guide, _) => "points and explains, never acts",
+        (Mode::Background, super::Share::App(a)) if a.is_empty() => "needs an app picked",
+        (Mode::Background, _) => "acts inside one app",
+        (Mode::Drive, _) => "uses your mouse and keyboard",
+    };
+    let mode = format!("Mode: {} ({what})", modes::title(m.mode));
+    let problem = m
+        .model_problem
+        .clone()
+        .or_else(|| m.blocked.clone())
+        .or_else(|| m.problem.clone().filter(|_| m.status != ConnStatus::Ready));
+    let retry = m.model_problem.is_some() || matches!(m.status, ConnStatus::Unreachable(_));
+    MenuStatus {
+        connection,
+        model,
+        mode,
+        problem,
+        retry,
+        drive: m.mode != Mode::Drive,
+    }
+}
+
+/// A menu item's text: "&" shown as itself (not a mnemonic), one line, cut
+/// to fit.
+fn menu_text(s: &str) -> String {
+    let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    super::app_model::clip_utf16(&one, INFO_MAX).replace('&', "&&")
+}
+
+/// The menu with the status on top: greyed lines, then what can be done
+/// about them (open the box, start the brain again, switch to Drive).
+pub fn menu_with_status(st: &MenuStatus, updates: Option<(&str, bool)>, rollback: Option<&str>) -> Vec<MenuItem> {
+    let info = |text: &str| MenuItem::Item {
+        id: ID_INFO,
+        text: menu_text(text),
+        enabled: false,
+    };
+    let mut m = vec![info(&st.connection), info(&st.model), info(&st.mode)];
+    if let Some(p) = &st.problem {
+        m.push(info(&format!("⚠ {p}")));
+    }
+    m.push(MenuItem::Separator);
+    m.push(MenuItem::Item {
+        id: ID_OPEN_BOX,
+        text: "Open Freefall".into(),
+        enabled: true,
+    });
+    if st.retry {
+        m.push(MenuItem::Item {
+            id: ID_RETRY,
+            text: "Start the brain again".into(),
+            enabled: true,
+        });
+    }
+    if st.drive {
+        m.push(MenuItem::Item {
+            id: ID_DRIVE,
+            text: "Switch to Drive…".into(),
+            enabled: true,
+        });
+    }
+    m.push(MenuItem::Separator);
+    m.extend(menu(updates, rollback));
     m
 }
 
@@ -416,6 +527,45 @@ mod tests {
         assert_eq!(decode_callback(0, lp(WM_LBUTTONUP, TRAY_ID)), TrayClick::None);
         assert_eq!(decode_callback(wp, lp(WM_RBUTTONUP, TRAY_ID)), TrayClick::None);
         assert_eq!(decode_callback(0, lp(NIN_SELECT, 7)), TrayClick::None);
+    }
+
+    #[test]
+    fn the_menu_says_how_freefall_is_doing() {
+        use crate::contracts::{ConnStatus, Mode};
+        let mut m = crate::shell::AppModel::new();
+        m.status = ConnStatus::Unreachable("port 8765 is in use".into());
+        m.mode = Mode::DryRun;
+        let st = menu_status(&m, "ChatGPT plan", "default");
+        assert_eq!(st.connection, "Brain not running: port 8765 is in use");
+        assert_eq!(st.model, "Model: ChatGPT plan");
+        assert_eq!(st.mode, "Mode: Dry-run (plans only, nothing is clicked)");
+        assert!(st.retry && st.drive);
+        m.status = ConnStatus::Ready;
+        m.problem = None;
+        m.mode = Mode::Drive;
+        m.model_problem = Some("The ChatGPT plan is not ready: the Codex CLI is not signed in & idle.".into());
+        let st = menu_status(&m, "OpenAI", "gpt-5.5");
+        assert_eq!(st.connection, "Connected to the brain");
+        assert_eq!(st.model, "Model: OpenAI (gpt-5.5)");
+        assert!(st.retry && !st.drive);
+        let items = menu_with_status(&st, None, None);
+        assert!(
+            matches!(&items[3], MenuItem::Item { id: ID_INFO, enabled: false, text } if text.starts_with("⚠ The ChatGPT plan") && text.contains("&&"))
+        );
+        assert!(items.iter().any(|i| matches!(i, MenuItem::Item { id: ID_RETRY, .. })));
+        assert!(!items.iter().any(|i| matches!(i, MenuItem::Item { id: ID_DRIVE, .. })));
+        assert!(matches!(items.last(), Some(MenuItem::Item { id: ID_QUIT, .. })));
+        m.status = ConnStatus::Off;
+        m.model_problem = None;
+        m.mode = Mode::Background;
+        m.share = crate::shell::Share::App(String::new());
+        m.blocked = crate::shell::modes::blocked(Mode::Background, true);
+        let st = menu_status(&m, "", "");
+        assert_eq!(st.connection, "Not connected: pick an app first");
+        assert_eq!(st.model, "Model: none picked");
+        assert!(st.mode.contains("needs an app"));
+        assert!(st.problem.unwrap().starts_with("Background works"));
+        assert!(!st.retry);
     }
 
     #[test]

@@ -21,7 +21,8 @@
 //! `CommandBox::take_actions` (no callbacks run inside the box's window
 //! procedure).
 
-use super::app_model::{AppModel, ModelOffer, StepStatus};
+use super::app_model::{AppModel, StepStatus};
+use super::modes;
 use super::shortcuts;
 use crate::contracts::Mode;
 
@@ -49,25 +50,53 @@ pub const MAX_STEP_LINES: usize = 8;
 pub const MODES: [Mode; 4] = [Mode::DryRun, Mode::Guide, Mode::Background, Mode::Drive];
 
 pub fn mode_title(m: Mode) -> &'static str {
-    match m {
-        Mode::DryRun => "Dry-run",
-        Mode::Guide => "Guide",
-        Mode::Background => "Background",
-        Mode::Drive => "Drive",
-    }
+    modes::title(m)
 }
 
+/// What the mode can do, in plain words.
 pub fn mode_note(m: Mode) -> &'static str {
-    match m {
-        Mode::DryRun => "Shows what it would do. Nothing is clicked.",
-        Mode::Background => "Acts in your apps while you keep working. Your pointer stays put.",
-        Mode::Drive => "Uses your real mouse and keyboard. Move to take over.",
-        Mode::Guide => "Explains, points and draws. You do the clicking; it never acts.",
-    }
+    modes::note(m)
 }
 
-/// Drive needs the Settings switch first.
-pub const DRIVE_LOCKED_NOTE: &str = "Turn on Allow Drive mode in Settings first.";
+/// Drive asks for the user's OK first (the Drive consent dialog).
+pub const DRIVE_LOCKED_NOTE: &str = "Drive uses your real mouse and keyboard, so Freefall asks for your OK first.";
+
+/// The header's words: what the request is doing (else the plain status),
+/// with the mode in front while it never acts ("Dry-run · Thinking…"); a
+/// failure is said as it is.
+pub fn header(m: &AppModel) -> String {
+    let fb = m.feedback.view();
+    let failed = fb.as_ref().is_some_and(|f| f.stage == super::feedback::Stage::Failed);
+    let line = fb.map(|f| feedback_line(&f)).unwrap_or_else(|| m.status_text());
+    if failed { line } else { modes::tagged(m.mode, &line) }
+}
+
+/// The card under the header: the model offer (the model cannot do real
+/// work) or the mode card (the mode is why nothing happened), with one or
+/// two buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardView {
+    pub note: String,
+    pub primary: String,
+    pub secondary: Option<String>,
+}
+
+/// The card to show: the model offer first (a model that cannot work is
+/// the bigger problem), else the mode card.
+pub fn card_for(m: &AppModel) -> Option<CardView> {
+    if let Some(o) = &m.offer {
+        return Some(CardView {
+            note: o.note.clone(),
+            primary: o.title.clone(),
+            secondary: o.provider.is_some().then(|| "Other models".to_string()),
+        });
+    }
+    m.mode_card.as_ref().map(|c| CardView {
+        note: c.note.clone(),
+        primary: c.primary.0.clone(),
+        secondary: c.secondary.as_ref().map(|s| s.0.clone()),
+    })
+}
 
 /// Where the box goes: `[x, y]` of its top-left corner.
 ///
@@ -208,7 +237,7 @@ pub struct CommandView {
     /// The brain problem and whether Retry shows (it failed, not connecting).
     pub problem: Option<(String, bool)>,
     pub sending: Option<String>,
-    pub offer: Option<ModelOffer>,
+    pub card: Option<CardView>,
     pub listening: bool,
     pub talk_hint: String,
     pub shortcut_note: Option<String>,
@@ -227,7 +256,10 @@ impl CommandView {
     pub fn build(m: &AppModel, recipients: &[String], now_ms: u64) -> Self {
         use crate::contracts::ConnStatus;
         let problem = match (&m.status, &m.problem) {
-            (ConnStatus::Ready, _) | (_, None) => None,
+            // A model that cannot plan, on a session that is up: Retry
+            // starts the brain again (after `codex login`, say).
+            (ConnStatus::Ready, _) => m.model_problem.clone().map(|p| (p, true)),
+            (_, None) => None,
             (s, Some(p)) => Some((p.clone(), matches!(s, ConnStatus::Unreachable(_)))),
         };
         let countdown = m.confirm_remaining_s(now_ms);
@@ -266,14 +298,10 @@ impl CommandView {
         let mode_index = MODES.iter().position(|x| *x == m.mode).unwrap_or(0);
         CommandView {
             // What the user's request is doing wins over the plain status.
-            status: m
-                .feedback
-                .view()
-                .map(|f| feedback_line(&f))
-                .unwrap_or_else(|| m.status_text()),
+            status: header(m),
             problem,
             sending: (m.status == ConnStatus::Ready).then(|| m.sending_text(recipients)),
-            offer: m.offer.clone(),
+            card: card_for(m),
             listening: m.listening,
             talk_hint: shortcuts::talk_hint(m.talk.as_ref()),
             shortcut_note: m.shortcut_note.clone(),
@@ -354,7 +382,7 @@ pub fn layout(v: &CommandView, measure: &dyn Fn(&str, i32) -> i32) -> (Vec<(Slot
             measure(s, inner).clamp(LINE, 2 * LINE),
         );
     }
-    if let Some(o) = &v.offer {
+    if let Some(o) = &v.card {
         put(&mut out, &mut col, Slot::OfferNote, measure(&o.note, inner).max(LINE));
         put(&mut out, &mut col, Slot::OfferButtons, ROW + 2);
     }
@@ -1022,8 +1050,8 @@ mod win {
                 Slot::OfferNote => put(ids::OFFER_NOTE, *r),
                 Slot::OfferButtons => {
                     put(ids::OFFER_ACCEPT, [x, y, 170, h]);
-                    if v.offer.as_ref().is_some_and(|o| o.provider.is_some()) {
-                        put(ids::OFFER_OTHER, [x + 178, y, 110, h]);
+                    if v.card.as_ref().is_some_and(|o| o.secondary.is_some()) {
+                        put(ids::OFFER_OTHER, [x + 178, y, 130, h]);
                     }
                 }
                 Slot::Ask => {
@@ -1090,9 +1118,10 @@ mod win {
         if let Some(s) = &v.sending {
             set(ids::SENDING, &format!("● {s}"));
         }
-        if let Some(o) = &v.offer {
+        if let Some(o) = &v.card {
             set(ids::OFFER_NOTE, &format!("⚠ {}", o.note));
-            set(ids::OFFER_ACCEPT, &o.title);
+            set(ids::OFFER_ACCEPT, &o.primary);
+            set(ids::OFFER_OTHER, o.secondary.as_deref().unwrap_or(""));
         }
         set(ids::MIC, if v.listening { "Stop" } else { "Talk" });
         set(ids::TALK_HINT, &v.talk_hint);
@@ -1517,6 +1546,32 @@ mod tests {
         assert_eq!(meter(0.0), "▯▯▯▯▯");
         assert_eq!(meter(1.0), "▮▮▮▮▮");
         assert_eq!(meter(0.01), "▮▯▯▯▯");
+    }
+
+    #[test]
+    fn the_box_says_the_mode_and_what_to_do_about_it() {
+        use crate::shell::{feedback, modes};
+        let mut m = AppModel::new();
+        m.apply(&HostEvent::Created(SessionInfo::default()), 0);
+        m.mode = Mode::DryRun;
+        assert_eq!(CommandView::build(&m, &[], 0).status, "Dry-run · Ready");
+        m.feedback.submitted(&ConnStatus::Ready, None, 5);
+        assert_eq!(header(&m), format!("Dry-run · {}", feedback::THINKING));
+        m.feedback.fail("The brain is not running", 6);
+        assert_eq!(header(&m), "The brain is not running", "a failure is said as it is");
+        assert!(mode_note(Mode::Background).contains("Start menu"));
+        // The mode card, with two buttons.
+        m.mode_card = modes::after_task(Mode::DryRun);
+        let c = CommandView::build(&m, &[], 7).card.unwrap();
+        assert_eq!(c.primary, modes::SWITCH_TO_DRIVE);
+        assert_eq!(c.secondary.as_deref(), Some(modes::USE_BACKGROUND));
+        // A model that cannot plan, on a live session: the problem row with
+        // Retry (the brain starts again).
+        m.model_problem = Some("The ChatGPT plan is not ready".into());
+        assert_eq!(
+            CommandView::build(&m, &[], 8).problem,
+            Some(("The ChatGPT plan is not ready".to_string(), true))
+        );
     }
 
     #[test]

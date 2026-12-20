@@ -218,6 +218,8 @@ struct App {
     status_written: Option<store::report::Readiness>,
     /// The companion's last painting failure noted in app.log.
     overlay_error: Option<String>,
+    /// The brain's last start failure shown (each new reason once).
+    brain_error: Option<String>,
     /// A mode the session uses instead of the saved one, never saved: the
     /// onboarding practice's dry run (Mac `forcedMode`).
     forced_mode: Option<Mode>,
@@ -529,6 +531,7 @@ impl App {
             first_look_running: false,
             status_written: None,
             overlay_error: None,
+            brain_error: None,
             forced_mode: None,
         };
         app.apply_shortcuts(&s);
@@ -564,11 +567,16 @@ impl App {
         if !app::may_open_session(&s, self.forced_mode) {
             return;
         }
-        if s.auto_start_brain
-            && let Some(b) = self.brain.as_mut()
-        {
+        if s.auto_start_brain && self.brain.is_some() {
             self.model.apply(&HostEvent::Status(ConnStatus::Connecting), now());
-            b.ensure(app::brain_spec(&s));
+            let spec = app::brain_spec(&s);
+            self.diag(&format!(
+                "starting the brain (model {})",
+                spec.app_provider.as_deref().unwrap_or("default")
+            ));
+            if let Some(b) = self.brain.as_mut() {
+                b.ensure(spec);
+            }
             self.refresh();
             return;
         }
@@ -609,6 +617,15 @@ impl App {
                 // Alive: the session's own retries carry on.
             }
             Ok((url, token, notes)) => {
+                self.diag(&format!(
+                    "brain ready at {url} ({})",
+                    if token.is_some() {
+                        "started by the app"
+                    } else {
+                        "one the app did not start"
+                    }
+                ));
+                self.brain_error = None;
                 if token.is_some() {
                     self.brain_health(true);
                 }
@@ -623,8 +640,27 @@ impl App {
                     self.brain_health(false);
                 }
                 let reason = crate::host::plain_reason(&f.reason);
-                self.model
-                    .apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
+                self.diag(&format!("brain did not start: {reason}"));
+                let new_reason = self.brain_error.as_deref() != Some(reason.as_str());
+                self.brain_error = Some(reason.clone());
+                let notices: Vec<String> = self
+                    .model
+                    .apply(&HostEvent::Status(ConnStatus::Unreachable(reason.clone())), now())
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        Effect::Notice(n) => Some(n),
+                        _ => None,
+                    })
+                    .collect();
+                // The model says it after a lost session; a first start
+                // that failed is said here, once per new reason.
+                if notices.is_empty() && new_reason {
+                    self.notice(&format!("Freefall's brain did not start: {reason}"));
+                }
+                for n in notices {
+                    self.notice(&n);
+                }
+                self.push_feedback();
                 self.refresh();
             }
         }
@@ -644,10 +680,24 @@ impl App {
         match app::session_spec(&s, &url, token, features, app::memory_text(&s, &self.memory)) {
             Some(spec) => self.handle.send(HostCommand::Connect(spec)),
             None => {
-                self.notice("Pick the app Freefall may see (Private mode).");
-                self.later.push_back(Later::Do(Do::PickApp));
+                // Nothing may be shared yet: the session in the old mode
+                // (or with the old app) must not carry on, and a press of
+                // talk says why instead of waiting for a brain never asked.
+                self.handle.send(HostCommand::Disconnect);
+                let why = crate::shell::modes::blocked(app::session_mode(&s), true).unwrap_or_default();
+                self.diag(&format!("no session: {why}"));
+                self.notice(&why);
+                self.queue_pick_app();
             }
         }
+    }
+
+    /// The app picker, once (a mode change and its reconnect both ask).
+    fn queue_pick_app(&mut self) {
+        if !self.later.iter().any(|l| matches!(l, Later::Do(Do::PickApp))) {
+            self.later.push_back(Later::Do(Do::PickApp));
+        }
+        wake(self.hwnd.0 as isize, WM_APP_LATER);
     }
 
     /// The practice's forced mode ends: the session goes back to the saved
@@ -798,6 +848,10 @@ impl App {
         let s = self.settings();
         match &e {
             HostEvent::Created(info) => {
+                self.diag(&format!(
+                    "session open ({})",
+                    app::session_mode(&app::session_settings(&s, self.forced_mode)).as_str()
+                ));
                 self.session = Some(info.clone());
                 let mode = app::session_mode(&app::session_settings(&s, self.forced_mode));
                 self.book.begin_session(mode.as_str(), unix_ms());
@@ -823,6 +877,14 @@ impl App {
                 self.book.on_clock(c);
                 self.later_once(Later::RefreshHistory);
             }
+            HostEvent::Error {
+                code,
+                speech_fallback: false,
+                ..
+            } => {
+                // The code only: messages may quote what is on screen.
+                self.diag(&format!("brain error: {code}"));
+            }
             HostEvent::Style(st) => match app::apply_style(&s, st) {
                 Ok(new) => {
                     let _ = self.save(new, SettingsChange::Nothing, PageEffect::Overlay);
@@ -831,12 +893,20 @@ impl App {
             },
             HostEvent::Status(st) => {
                 match st {
+                    ConnStatus::Off if self.session.is_some() => {
+                        self.diag("session closed");
+                        self.session = None;
+                        self.later_once(Later::RefreshHistory);
+                    }
                     ConnStatus::Off => {
                         self.session = None;
                         // History's task buttons need an open session.
                         self.later_once(Later::RefreshHistory);
                     }
-                    ConnStatus::Unreachable(_) => self.revive_brain(),
+                    ConnStatus::Unreachable(why) => {
+                        self.diag(&format!("brain unreachable: {}", why.trim()));
+                        self.revive_brain()
+                    }
                     _ => {}
                 }
                 self.write_status();
@@ -901,7 +971,13 @@ impl App {
         if let Some(a) = &alert {
             self.diag(&format!("request failed: {a}"));
         }
-        let view = self.model.feedback.view();
+        let mode = self.model.mode;
+        let view = self.model.feedback.view().map(|mut v| {
+            if v.stage != crate::shell::feedback::Stage::Failed {
+                v.text = crate::shell::modes::tagged(mode, &v.text);
+            }
+            v
+        });
         match self.overlay.as_mut() {
             Some(o) => o.set_feedback(view),
             None => {
@@ -983,6 +1059,9 @@ impl App {
         self.model
             .feedback
             .talk_down(&self.model.status, problem.as_deref(), now());
+        if let Some(why) = self.model.blocked.clone() {
+            self.model.feedback.fail(&why, now());
+        }
         self.push_feedback();
     }
 
@@ -1041,6 +1120,9 @@ impl App {
                 self.model
                     .feedback
                     .submitted(&self.model.status, problem.as_deref(), now());
+                if let Some(why) = self.model.blocked.clone() {
+                    self.model.feedback.fail(&why, now());
+                }
                 self.push_feedback();
             }
             if a == crate::shell::command_box::CommandAction::Dismiss {
@@ -1174,6 +1256,11 @@ impl App {
                 // The consent question is a modal: with the state released.
                 Do::Live(true) => self.later.push_back(Later::Do(Do::Live(true))),
                 Do::ToggleBox => self.toggle_box(),
+                Do::Card(primary) => {
+                    let s = self.settings();
+                    let dos = app::card_click(&self.model, primary, &s);
+                    self.run(dos);
+                }
                 Do::UserStopped => self.model.user_stopped(now()),
                 Do::AcceptOffer => {
                     let s = self.settings();
@@ -1190,7 +1277,8 @@ impl App {
                     }
                 }
                 // Windows and modals: with the state released.
-                d @ (Do::AskDrive | Do::PickApp | Do::OpenSettings(_) | Do::OpenHistory | Do::Quit) => {
+                Do::PickApp => self.queue_pick_app(),
+                d @ (Do::AskDrive | Do::OpenSettings(_) | Do::OpenHistory | Do::Quit) => {
                     self.later.push_back(Later::Do(d))
                 }
             }
@@ -1913,7 +2001,22 @@ impl App {
 
 /// The model's copies of the settings it shows.
 fn sync_model(m: &mut AppModel, s: &AppSettings) {
-    m.mode = app::session_mode(s);
+    let mode = app::session_mode(s);
+    if m.mode != mode {
+        m.mode_card = None; // a card about the old mode
+    }
+    m.mode = mode;
+    let app_missing = app::capture_choice(s).is_none();
+    m.blocked = crate::shell::modes::blocked(mode, app_missing);
+    if m.blocked.is_some() {
+        m.mode_card = crate::shell::modes::blocked_card(mode, app_missing);
+    } else if m
+        .mode_card
+        .as_ref()
+        .is_some_and(|c| c.primary.1 == crate::shell::modes::ModeFix::PickApp)
+    {
+        m.mode_card = None; // an app is picked now
+    }
     m.drive_allowed = s.drive_consent;
     m.confirm_cap_s = s.countdown.clamp(1, 10);
     m.share = match app::capture_choice(s) {
@@ -2113,12 +2216,22 @@ fn run_later(l: Later) {
             .flatten() else {
                 return;
             };
-            let (title, enabled, back) = with_app(|a| {
+            let (title, enabled, back, status) = with_app(|a| {
                 let (t, e) = a.updates.menu();
-                (t, e, a.installer.rollback(system::updates::CURRENT).map(|(v, _, _)| v))
+                let s = a.settings();
+                let status = tray::menu_status(&a.model, &s.provider, &s.model);
+                (
+                    t,
+                    e,
+                    a.installer.rollback(system::updates::CURRENT).map(|(v, _, _)| v),
+                    Some(status),
+                )
             })
-            .unwrap_or_else(|| ("Check for Updates\u{2026}".into(), false, None));
-            let items = tray::menu(Some((title.as_str(), enabled)), back.as_deref());
+            .unwrap_or_else(|| ("Check for Updates\u{2026}".into(), false, None, None));
+            let items = match &status {
+                Some(st) => tray::menu_with_status(st, Some((title.as_str(), enabled)), back.as_deref()),
+                None => tray::menu(Some((title.as_str(), enabled)), back.as_deref()),
+            };
             let picked = tray.show_menu(&items, x, y);
             with_app(|a| {
                 a.tray = Some(tray);
@@ -2130,6 +2243,24 @@ fn run_later(l: Later) {
             });
             match picked {
                 Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
+                Some(tray::ID_OPEN_BOX) => {
+                    with_app(|a| {
+                        let anchor = a.tray.as_ref().and_then(|t| t.anchor_rect());
+                        if let Some(b) = a.cbox.as_mut() {
+                            b.open(&a.model, anchor);
+                        }
+                    });
+                }
+                Some(tray::ID_RETRY) => {
+                    with_app(|a| a.run(vec![Do::Retry]));
+                }
+                Some(tray::ID_DRIVE) => {
+                    with_app(|a| {
+                        let s = a.settings();
+                        a.run(app::set_mode(&s, Mode::Drive));
+                    });
+                    run_pending();
+                }
                 Some(tray::ID_QUIT) => run_later(Later::Do(Do::Quit)),
                 Some(tray::ID_ROLLBACK) => {
                     let v = with_app(|a| a.installer.rollback(system::updates::CURRENT).map(|(v, _, _)| v)).flatten();

@@ -13,6 +13,7 @@ use crate::contracts::{
 use freefall_client_core::protocol::brain::Speaker;
 
 use super::feedback::Feedback;
+use super::modes::{self, ModeCard};
 use super::notices::{self, Notice};
 use super::shortcuts;
 
@@ -190,6 +191,15 @@ pub struct AppModel {
     /// What the user sees about their request right now (the companion's
     /// pill and the box's header).
     pub feedback: Feedback,
+    /// Why no session can open with these settings (not a brain problem):
+    /// Background with no app picked ([`modes::blocked`]).
+    pub blocked: Option<String>,
+    /// The model cannot plan (the brain's `provider` error, e.g. the
+    /// ChatGPT plan not signed in): kept until the next connection, so the
+    /// box and the tray menu keep saying it after the notice has gone.
+    pub model_problem: Option<String>,
+    /// What the mode in force cannot do, with one-click fixes.
+    pub mode_card: Option<ModeCard>,
     last_notice: Option<(String, u64)>,
 }
 
@@ -221,6 +231,9 @@ impl Default for AppModel {
             shortcut_note: None,
             reconnect_attempt: 0,
             feedback: Feedback::new(),
+            blocked: None,
+            model_problem: None,
+            mode_card: None,
             last_notice: None,
         }
     }
@@ -488,6 +501,15 @@ impl AppModel {
             "active" => match &mut self.now {
                 Some(t) if t.task_id == u.task_id => t.title = u.title.clone(),
                 _ => {
+                    // A new request: the card about the last one goes (a
+                    // card about picking an app stays until one is picked).
+                    if self
+                        .mode_card
+                        .as_ref()
+                        .is_some_and(|c| c.primary.1 != modes::ModeFix::PickApp)
+                    {
+                        self.mode_card = None;
+                    }
                     self.end_task(false, now_ms);
                     self.now = Some(NowCard {
                         task_id: u.task_id.clone(),
@@ -499,6 +521,9 @@ impl AppModel {
             },
             "done" | "stopped" => {
                 let landed = u.state == "done";
+                if self.mode_card.is_none() {
+                    self.mode_card = modes::after_task(self.mode);
+                }
                 if self.now.as_ref().is_some_and(|t| t.task_id == u.task_id) {
                     self.end_task(landed, now_ms);
                 } else if !self.recent.iter().any(|r| r.task_id == u.task_id) {
@@ -570,7 +595,7 @@ impl AppModel {
                             self.show_notice(&n, now_ms, &mut out);
                         }
                     }
-                    ConnStatus::Connecting => {}
+                    ConnStatus::Connecting => self.model_problem = None,
                     ConnStatus::Off => {
                         self.busy = false;
                         self.activity = Activity::Idle;
@@ -696,9 +721,15 @@ impl AppModel {
                         note: message.trim().to_string(),
                     });
                 }
+                if code == "provider" && !message.trim().is_empty() {
+                    self.model_problem = Some(message.trim().to_string());
+                }
                 if !speech_fallback {
                     let n = notices::error(code, message);
                     self.show_notice(&n, now_ms, &mut out);
+                    if self.mode_card.is_none() && notices::mode_may_be_why(code) {
+                        self.mode_card = modes::after_background_error(self.mode);
+                    }
                 }
             }
             HostEvent::Stopped { by_user } => {
@@ -911,6 +942,86 @@ mod tests {
         assert!(m.now.is_none());
         assert!(!m.busy);
         assert_eq!(m.recent[0].title, "Fill the form");
+    }
+
+    #[test]
+    fn a_model_that_cannot_plan_stays_said_until_the_next_connection() {
+        let mut m = AppModel::new();
+        m.apply(&HostEvent::Created(SessionInfo::default()), 0);
+        let msg = "The ChatGPT plan is not ready: the Codex CLI is not signed in. Run `codex login`.";
+        let fx = m.apply(
+            &HostEvent::Error {
+                code: "provider".into(),
+                message: msg.into(),
+                speech_fallback: false,
+            },
+            10,
+        );
+        assert!(matches!(&fx[..], [Effect::Notice(n)] if n == "The model is not ready"));
+        assert_eq!(m.model_problem.as_deref(), Some(msg));
+        assert_eq!(m.answer.as_deref(), Some(msg), "the card has the brain's words");
+        m.apply(
+            &HostEvent::Label {
+                label: "Listening".into(),
+                detail: None,
+            },
+            20,
+        );
+        assert!(m.model_problem.is_some(), "still said while the session is up");
+        m.apply(&HostEvent::Status(ConnStatus::Connecting), 30);
+        assert_eq!(m.model_problem, None, "a new connection asks the brain again");
+    }
+
+    #[test]
+    fn a_task_in_a_mode_that_never_acts_offers_drive() {
+        let task = |state: &str| {
+            HostEvent::Task(TaskUpdate {
+                task_id: "t".into(),
+                state: state.into(),
+                title: "open the start menu".into(),
+                notes: vec![],
+                origin: None,
+            })
+        };
+        let mut m = AppModel::new();
+        m.mode = Mode::DryRun;
+        m.apply(&HostEvent::Created(SessionInfo::default()), 0);
+        m.apply(&task("active"), 1);
+        assert_eq!(m.mode_card, None);
+        m.apply(&task("done"), 2);
+        let c = m.mode_card.clone().unwrap();
+        assert_eq!(c.primary.1, modes::ModeFix::Drive);
+        assert!(c.note.contains("Nothing was clicked"));
+        // The next request takes the card away.
+        m.apply(
+            &HostEvent::Task(TaskUpdate {
+                task_id: "t2".into(),
+                state: "active".into(),
+                title: "again".into(),
+                notes: vec![],
+                origin: None,
+            }),
+            3,
+        );
+        assert_eq!(m.mode_card, None);
+        // Drive: no card.
+        let mut d = AppModel::new();
+        d.mode = Mode::Drive;
+        d.apply(&task("active"), 1);
+        d.apply(&task("done"), 2);
+        assert_eq!(d.mode_card, None);
+        // Background: a refusal offers Drive.
+        let mut b = AppModel::new();
+        b.mode = Mode::Background;
+        b.apply(
+            &HostEvent::Error {
+                code: "stuck".into(),
+                message: String::new(),
+                speech_fallback: false,
+            },
+            1,
+        );
+        assert_eq!(b.mode_card.unwrap().primary.1, modes::ModeFix::Drive);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod command_box;
 pub mod feedback;
 pub mod hotkeys;
 pub mod icons;
+pub mod modes;
 pub mod notices;
 pub mod notify;
 pub mod shortcuts;

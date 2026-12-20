@@ -16,9 +16,10 @@ use crate::host::brain_manager::StartFailure;
 use crate::host::{BrainManager, BrainSpec};
 use crate::pages::settings_panes::{self, Effect as PageEffect, Pane};
 use crate::pages::{HistoryStep, HistoryTask};
-use crate::shell::RecentItem;
 use crate::shell::command_box::CommandAction;
 use crate::shell::hotkeys::ShellAction;
+use crate::shell::modes::{self, ModeFix};
+use crate::shell::{AppModel, RecentItem};
 use crate::store::history::{TaskBook, TaskRecord};
 use crate::store::memory::{MemoryStore, memory_set_text};
 use crate::store::models;
@@ -288,6 +289,9 @@ pub enum Do {
     UserStopped,
     /// Take the offered model (the box's offer card).
     AcceptOffer,
+    /// A button of the box's card: the first (true) or the second. The
+    /// card is the model offer or the mode card ([`card_click`]).
+    Card(bool),
     Quit,
 }
 
@@ -308,12 +312,13 @@ pub fn on_command(a: CommandAction, s: &AppSettings) -> Vec<Do> {
             })]
         }
         A::Retry => vec![Do::Retry],
-        A::AcceptOffer => vec![Do::AcceptOffer],
-        A::OtherModels => vec![Do::OpenSettings(Pane::Models)],
+        A::AcceptOffer => vec![Do::Card(true)],
+        A::OtherModels => vec![Do::Card(false)],
         // The mic button toggles: the UI knows whether it is open.
         A::MicToggled => vec![],
         A::SetMode(m) => set_mode(s, m),
-        A::DriveLocked => vec![Do::OpenSettings(Pane::Safety)],
+        // Drive without the consent yet: the Drive consent dialog asks.
+        A::DriveLocked => set_mode(s, Mode::Drive),
         // Live goes through the voice package (the microphone, the
         // voice-kept-local refusal) after the consent check, never
         // straight to the host.
@@ -347,6 +352,32 @@ pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
         }
         Err(settings_panes::Refused::NeedsDriveConsent { .. }) => vec![Do::AskDrive],
         Err(settings_panes::Refused::Problem(_)) => vec![],
+    }
+}
+
+/// A click on the box's card: the model offer's buttons (take its model,
+/// or Settings > Models), else the mode card's fix (Drive through its
+/// consent, Background, or the app picker).
+pub fn card_click(m: &AppModel, primary: bool, s: &AppSettings) -> Vec<Do> {
+    if m.offer.is_some() {
+        return if primary {
+            vec![Do::AcceptOffer]
+        } else {
+            vec![Do::OpenSettings(Pane::Models)]
+        };
+    }
+    let Some(c) = &m.mode_card else {
+        return vec![];
+    };
+    let fix = if primary {
+        Some(c.primary.1)
+    } else {
+        c.secondary.as_ref().map(|x| x.1)
+    };
+    match fix.map(|f| (f, modes::fix_mode(f))) {
+        Some((_, Some(mode))) => set_mode(s, mode),
+        Some((ModeFix::PickApp, None)) => vec![Do::PickApp],
+        _ => vec![],
     }
 }
 
@@ -812,14 +843,41 @@ mod tests {
         assert_eq!(on_command(CommandAction::SetLive(true), &s), vec![Do::Live(true)]);
         assert_eq!(on_command(CommandAction::SetLive(false), &s), vec![Do::Live(false)]);
         assert_eq!(on_command(CommandAction::Quit, &s), vec![Do::Quit]);
-        assert_eq!(
-            on_command(CommandAction::DriveLocked, &s),
-            vec![Do::OpenSettings(Pane::Safety)]
-        );
+        // Drive from the picker without the consent: the consent dialog.
+        assert_eq!(on_command(CommandAction::DriveLocked, &s), vec![Do::AskDrive]);
+        assert_eq!(on_command(CommandAction::AcceptOffer, &s), vec![Do::Card(true)]);
+        assert_eq!(on_command(CommandAction::OtherModels, &s), vec![Do::Card(false)]);
         assert_eq!(
             on_command(CommandAction::CopyAnswer("a".into()), &s),
             vec![Do::Copy("a".into())]
         );
+    }
+
+    #[test]
+    fn the_card_offers_the_model_first_then_the_mode_fixes() {
+        let mut s = settings();
+        s.mode = Mode::DryRun;
+        let mut m = AppModel::new();
+        assert_eq!(card_click(&m, true, &s), vec![]);
+        m.mode_card = modes::after_task(Mode::DryRun);
+        // Switch to Drive goes through the Drive consent dialog.
+        assert_eq!(card_click(&m, true, &s), vec![Do::AskDrive]);
+        // Use Background with no app picked: saved, then the picker.
+        let out = card_click(&m, false, &s);
+        assert!(
+            matches!(&out[..], [Do::Save(n, SettingsChange::Reconnect, _), Do::PickApp] if n.mode == Mode::Background)
+        );
+        m.mode_card = modes::blocked_card(Mode::Background, true);
+        assert_eq!(card_click(&m, true, &s), vec![Do::PickApp]);
+        s.drive_consent = true;
+        assert!(matches!(&card_click(&m, false, &s)[..], [Do::Save(n, _, _)] if n.mode == Mode::Drive));
+        m.offer = Some(crate::shell::ModelOffer {
+            provider: None,
+            title: "Pick a real model".into(),
+            note: "No key".into(),
+        });
+        assert_eq!(card_click(&m, true, &s), vec![Do::AcceptOffer]);
+        assert_eq!(card_click(&m, false, &s), vec![Do::OpenSettings(Pane::Models)]);
     }
 
     #[test]
