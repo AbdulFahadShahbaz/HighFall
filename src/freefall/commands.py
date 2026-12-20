@@ -65,6 +65,7 @@ VERBS = {
     "open",
     "ink",
     "copy",
+    draw.STYLE_VERB,
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double",
@@ -410,6 +411,9 @@ def parse_line(
         if label is None:
             return bad('point X Y takes an optional quoted label: point X Y "label"')
         return Command("point_at", {"x": xy[0], "y": xy[1], "label": label}, raw, index)
+
+    if verb == draw.STYLE_VERB:
+        return draw.parse_style(verb_word, rest, raw, index, Command)
 
     if verb in INK_VERBS:
         return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)

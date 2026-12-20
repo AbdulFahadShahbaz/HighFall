@@ -148,6 +148,12 @@ BACKGROUND_HINT = (
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
+# The overlay's own look (capability `style`): only when the user asks.
+STYLE_PROMPT = """
+style text=COLOR background=COLOR size=small|normal|large pointer=slow|normal|fast
+                          (change how your own overlay looks, only when the user asks: its text and background colours, text size and how fast the pointer moves; colours are the drawing colours; keep the text readable on the background)
+"""
+
 POINT_PROMPT = """
 Pointer lane (available in this session):
 point "Click the \\"Apply\\" button"   (one short mouse step: click, double click, right click, drag or scroll; a fast pointer model finds the target and acts)
@@ -261,6 +267,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    style: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -279,6 +286,8 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    style: the client changes its overlay's look (capability `style`): adds
+    the `style` line.
     """
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
@@ -292,7 +301,7 @@ def system_prompt(
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
         if guide:
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
-    seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
+    seen = (DRAW_VISIBLE_NOTE if draw and draw_visible else "") + (STYLE_PROMPT if style else "")
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)

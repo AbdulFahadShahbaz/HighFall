@@ -48,6 +48,36 @@ HEADER = struct.Struct(">BdI")
 OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
+# session.create `speed`: the tier the session runs at. fastest: the brain
+# waits less for the app to answer each action (FASTEST_APP_RESPONSE_S).
+SPEEDS = ("default", "fastest")
+FASTEST_APP_RESPONSE_S = 0.75
+# session.create `overlay_style`: the look the user chose (protocol x-style).
+OVERLAY_STYLE = {
+    "text": None,
+    "background": None,
+    "size": ("small", "normal", "large"),
+    "pointer_speed": ("slow", "normal", "fast"),
+}
+
+
+def overlay_style(value) -> dict | None:
+    """The checked session.create overlay_style, or ValueError."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - set(OVERLAY_STYLE):
+        raise ValueError("invalid overlay_style")
+    out = {}
+    for key, allowed in OVERLAY_STYLE.items():
+        v = value.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, str) or not 0 < len(v) <= 32 or not v.isprintable():
+            raise ValueError("invalid overlay_style")
+        if allowed is not None and v not in allowed:
+            raise ValueError("invalid overlay_style")
+        out[key] = v
+    return out
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
@@ -350,6 +380,9 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        # session.create speed (SPEEDS) and overlay_style (overlay_style()).
+        self.speed = None
+        self.overlay_style = None
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
         # only: the lines hold typed text, and benches read just their own run.
         self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
@@ -489,6 +522,11 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        speed = data.get("speed")
+        if speed is not None and speed not in SPEEDS:
+            raise ValueError("invalid speed")
+        self.speed = speed
+        self.overlay_style = overlay_style(data.get("overlay_style"))
         await self.emit(
             "session.created",
             session=self.id,
@@ -503,6 +541,7 @@ class Session:
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
+            **({"speed": self.speed} if self.speed else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
@@ -1016,7 +1055,11 @@ class Session:
                 max_seconds=cfg.max_seconds,
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
-                app_response_timeout_s=cfg.app_response_timeout_s,
+                app_response_timeout_s=(
+                    min(cfg.app_response_timeout_s, FASTEST_APP_RESPONSE_S)
+                    if self.speed == "fastest"
+                    else cfg.app_response_timeout_s
+                ),
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
                 guide=guide,
@@ -1028,8 +1071,12 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                style="style" in self.capabilities and not self.local,
             ),
         )
+        if planning and self.overlay_style and "style" in self.capabilities and not self.local:
+            look = " ".join(f"{k}={v}" for k, v in self.overlay_style.items())
+            b.hints.append(f"Your overlay looks like this now (the user's choice): {look}")
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:

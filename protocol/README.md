@@ -20,6 +20,13 @@ validates against the schema; binary frames carry media with a 13-byte header
   (`freefall-app`) implement it; the headless Windows CLI still acknowledges
   draw lines as no input, and Linux is marked TODO there. A client sends the
   `draw` capability only while its overlay is up.
+- `x-style`: the overlay's own look. A client with the `style` capability
+  gets the `style [text=COLOR] [background=COLOR] [size=small|normal|large]
+  [pointer=slow|normal|fast]` line (no input; refused by the brain without
+  the capability) and may send its current look as `session.create`
+  `overlay_style`. `session.create` `speed` (`default` or `fastest`) picks
+  the session's speed tier; the brain echoes it in `session.created`.
+  Implemented by the brain and the Windows tray app.
 - `input.audio.end` and `input.text.append` may carry `pointer` (`{x, y}` in
   global points): where a spoken or typed "click here" lands.
 

@@ -89,9 +89,62 @@ pub fn is_draw_verb(v: &str) -> bool {
     SHAPES.contains(&v) || v == "clear"
 }
 
-/// A drawing verb or its element form (`el_box` ...).
+/// A drawing verb, its element form (`el_box` ...) or `style`
+/// (draw.py ALL_DRAW_VERBS).
 pub fn is_any_draw_verb(v: &str) -> bool {
-    is_draw_verb(v) || v.strip_prefix("el_").is_some_and(|s| ELEMENT_SHAPES.contains(&s))
+    is_draw_verb(v) || v == STYLE_VERB || v.strip_prefix("el_").is_some_and(|s| ELEMENT_SHAPES.contains(&s))
+}
+
+/// `style text=COLOR background=COLOR size=... pointer=...`: the overlay's
+/// own look (capability `style`). Goes to the overlay, never sends input.
+pub const STYLE_VERB: &str = "style";
+/// What a `style` line may set, in the order it is written back.
+pub const STYLE_OPTIONS: &[(&str, &[&str])] = &[
+    ("text", COLORS),
+    ("background", COLORS),
+    ("size", &["small", "normal", "large"]),
+    ("pointer", &["slow", "normal", "fast"]),
+];
+const STYLE_ALIASES: &[(&str, &str)] = &[("bg", "background"), ("speed", "pointer")];
+
+/// `style key=value ...` (draw.py parse_style): a Command, a Rejected, or
+/// None for prose ("Style the heading").
+pub fn parse_style(verb_word: &str, rest: &str, raw: &str, index: i64) -> Option<Parsed> {
+    let prose_ok = verb_word.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    let bad = |reason: String| if prose_ok { None } else { rejected(raw, reason, index) };
+    let mut args = Map::new();
+    // Python's str.split(): runs of its whitespace.
+    for tok in rest.split(is_space).filter(|t| !t.is_empty()) {
+        let Some((key, value)) = tok.split_once('=') else {
+            return bad("style takes key=value options: style text=white background=indigo".into());
+        };
+        let key = lower(key);
+        let key = STYLE_ALIASES
+            .iter()
+            .find(|(a, _)| *a == key)
+            .map_or(key.clone(), |(_, b)| b.to_string());
+        let value = lower(value.trim_matches(|c| c == '"' || c == '\''));
+        let Some((_, allowed)) = STYLE_OPTIONS.iter().find(|(k, _)| *k == key) else {
+            return bad(format!("unknown style option {}: text, background, size or pointer", repr(&key)));
+        };
+        if !allowed.contains(&value.as_str()) {
+            return bad(format!("style {key} must be one of {}", allowed.join(", ")));
+        }
+        args.insert(key, Value::String(value));
+    }
+    if args.is_empty() {
+        return bad("style needs text=, background=, size= or pointer=".into());
+    }
+    if args.get("text").is_some() && args.get("text") == args.get("background") {
+        return bad("style text and background must differ".into());
+    }
+    let mut cmd = Command::new(STYLE_VERB, args, raw, index);
+    let line = format_line(&cmd);
+    if raw != line {
+        cmd.source = Some(raw.into());
+    }
+    cmd.raw = line;
+    Some(Parsed::Command(cmd))
 }
 
 pub fn alias(v: &str) -> String {
@@ -573,6 +626,15 @@ fn show(v: &Value) -> String {
 pub fn format_line(cmd: &Command) -> String {
     let a = &cmd.args;
     let verb = base_verb(&cmd.verb);
+    if verb == STYLE_VERB {
+        let mut parts = vec![verb.to_string()];
+        for (k, _) in STYLE_OPTIONS {
+            if let Some(v) = a.get(*k) {
+                parts.push(format!("{k}={}", show(v)));
+            }
+        }
+        return parts.join(" ");
+    }
     let get = |k: &str| a.get(k).map(show).unwrap_or_default();
     let mut parts = vec![verb.to_string()];
     if verb == "step" {

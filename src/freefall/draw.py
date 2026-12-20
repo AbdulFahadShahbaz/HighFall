@@ -71,7 +71,11 @@ DRAW_ALIASES = {
 # Shapes that also take `#N` (an element of the turn's table) instead of a place.
 ELEMENT_SHAPES = {"box", "highlight", "circle", "ellipse", "arrow", "step", "label", "card", "answer"}
 ELEMENT_DRAW_VERBS = {f"el_{s}" for s in ELEMENT_SHAPES}
-ALL_DRAW_VERBS = DRAW_VERBS | ELEMENT_DRAW_VERBS
+# `style text=COLOR background=COLOR size=... pointer=...`: the overlay's own
+# look (capability `style`). It goes to the overlay like a drawing, draws
+# nothing and never sends input.
+STYLE_VERB = "style"
+ALL_DRAW_VERBS = DRAW_VERBS | ELEMENT_DRAW_VERBS | {STYLE_VERB}
 # What every client has drawn since v1: these, with no option, label or
 # element, go to clients without the `draw` capability too.
 LEGACY_KEYS = {
@@ -284,6 +288,49 @@ def _options(verb: str, opts: list[str]) -> dict[str, Any] | Bad:
     return out
 
 
+# What a `style` line may set, in the order it is written back.
+STYLE_OPTIONS = {
+    "text": COLORS,
+    "background": COLORS,
+    "size": ("small", "normal", "large"),
+    "pointer": ("slow", "normal", "fast"),
+}
+STYLE_ALIASES = {"bg": "background", "speed": "pointer"}
+
+
+def parse_style(verb_word: str, rest: str, raw: str, index: int, command_cls):
+    """`style key=value ...`: a Command, a Rejected, or None for prose
+    ("Style the heading")."""
+    from .commands import Rejected
+
+    def bad(reason: str):
+        return None if verb_word[:1].isupper() else Rejected(raw=raw, reason=reason, index=index)
+
+    args: dict[str, str] = {}
+    for tok in rest.split():
+        key, eq, value = tok.partition("=")
+        if not eq:
+            return bad("style takes key=value options: style text=white background=indigo")
+        key = STYLE_ALIASES.get(key.lower(), key.lower())
+        value = value.strip("\"'").lower()
+        allowed = STYLE_OPTIONS.get(key)
+        if allowed is None:
+            return bad(f"unknown style option {key!r}: text, background, size or pointer")
+        if value not in allowed:
+            return bad(f"style {key} must be one of {', '.join(allowed)}")
+        args[key] = value
+    if not args:
+        return bad("style needs text=, background=, size= or pointer=")
+    if args.get("text") is not None and args.get("text") == args.get("background"):
+        return bad("style text and background must differ")
+    cmd = command_cls(STYLE_VERB, args, raw, index)
+    line = format_line(cmd)
+    cmd.raw = line
+    if raw != line:
+        cmd.source = raw
+    return cmd
+
+
 def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds, size, elements, command_cls):
     """One draw line, or None for prose ("Label the field", "Step 1: open it").
 
@@ -455,6 +502,8 @@ def format_line(cmd) -> str:
 
     a = cmd.args
     verb = base_verb(cmd.verb)
+    if verb == STYLE_VERB:
+        return " ".join([verb] + [f"{k}={a[k]}" for k in STYLE_OPTIONS if k in a])
     parts = [verb]
     if verb == "step":
         parts.append(str(a["n"]))

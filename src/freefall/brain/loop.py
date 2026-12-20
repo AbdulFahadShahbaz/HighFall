@@ -208,6 +208,9 @@ class BrainConfig:
     # The model sees its own drawings in the screenshots (the client lets
     # the drawing layer into capture). The prompt says which marks are its own.
     draw_visible: bool = False
+    # The client changes its overlay's look on a `style` line (capability
+    # `style`). Off: style lines are refused here with feedback.
+    style: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
     # Background mode: input goes to one app's pid, so global shortcuts
@@ -831,6 +834,10 @@ class Brain:
 
     def _draw_refusal(self, cmd: Command) -> str | None:
         """Why a draw line may not go out (capability, limits), or None."""
+        if cmd.verb == draw.STYLE_VERB:
+            if not self.cfg.style:
+                return "this client cannot change how its overlay looks"
+            return self.draw_budget.check(cmd, self.clock.now())
         if not self.cfg.draw and not draw.is_legacy(cmd):
             return (
                 "this client cannot draw that; use say, point, or plain circle, arrow and highlight "
@@ -1795,6 +1802,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            style=self.cfg.style,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(

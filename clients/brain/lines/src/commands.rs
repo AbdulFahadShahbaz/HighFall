@@ -20,7 +20,7 @@ use crate::links::link_error;
 
 pub const VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "inspect", "say", "done",
-    "task", "note", "point", "focus", "open", "ink", "copy",
+    "task", "note", "point", "focus", "open", "ink", "copy", "style",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -521,6 +521,10 @@ pub fn parse_line(
             raw,
             index,
         )));
+    }
+
+    if verb == draw::STYLE_VERB {
+        return draw::parse_style(&verb_word, &rest, raw, index);
     }
 
     if draw::is_draw_verb(&verb) {
