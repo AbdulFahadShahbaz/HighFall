@@ -14,6 +14,8 @@
 //!   its log.
 //! - [`subproc`]: the brain's one-shot commands (`speech-model`, `notes`,
 //!   `update`, `doctor`).
+//! - [`jobs`]: the tray app's background jobs, whose completion always
+//!   reaches the UI thread.
 //!
 //! Everything but the `win_*` files is OS-neutral and tested with fakes.
 
@@ -23,6 +25,7 @@ pub mod consent_bridge;
 pub mod env;
 pub mod factory;
 pub mod hooks_owner;
+pub mod jobs;
 pub mod logs;
 pub mod reconnect;
 pub mod state_poll;

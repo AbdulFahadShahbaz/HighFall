@@ -39,6 +39,7 @@ use crate::contracts::{
     SystemClock, UiSink, VoiceControl,
 };
 use crate::host::consent_bridge::{ANSWER_WAIT, ConsentQuestion};
+use crate::host::jobs::{Job, Queue, drain, queue};
 use crate::host::win_factory::WinFactory;
 use crate::host::{BrainManager, Host, HostHandle, channel_asker};
 use crate::overlay::draw_gate::{DrawGate, DrawShared};
@@ -71,40 +72,27 @@ const TIMER_SLOW: usize = 2;
 const TICK_MS: u32 = 100;
 const SLOW_MS: u32 = 1000;
 
-/// A queue another thread fills and the UI thread drains on a message.
-type Queue<T> = Arc<Mutex<VecDeque<T>>>;
-
-/// What a finished background job does on the UI thread (with the app
-/// state released: it borrows it itself, and may update pages).
-type Job = Box<dyn FnOnce() + Send>;
-
 /// Runs `work` on its own thread (a key check over the network, the
 /// brain's CLI, an update download), never on the UI thread, which also
 /// runs the overlay's Stop button and the confirmation pill; then `done`
-/// with the result on the UI thread.
+/// on the UI thread (with the app state released: it borrows it itself,
+/// and may update pages). `done` always runs: with Err when the work
+/// panicked or its thread did not start, so it must clear what its job
+/// set in either case.
 fn spawn_job<T: Send + 'static>(
     jobs: &Queue<Job>,
     hwnd: HWND,
     work: impl FnOnce() -> T + Send + 'static,
-    done: impl FnOnce(T) + Send + 'static,
+    done: impl FnOnce(Result<T, String>) + Send + 'static,
 ) {
-    let (q, target) = (jobs.clone(), hwnd.0 as isize);
-    let spawned = std::thread::Builder::new().name("freefall-job".into()).spawn(move || {
-        let r = work();
-        if let Ok(mut g) = q.lock() {
-            g.push_back(Box::new(move || done(r)));
-        }
-        wake(target, WM_APP_JOB);
-    });
-    drop(spawned);
-}
-
-fn queue<T>() -> Queue<T> {
-    Arc::new(Mutex::new(VecDeque::new()))
-}
-
-fn drain<T>(q: &Queue<T>) -> Vec<T> {
-    q.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default()
+    let target = hwnd.0 as isize;
+    crate::host::jobs::spawn(
+        jobs,
+        Arc::new(move || wake(target, WM_APP_JOB)),
+        crate::host::jobs::thread_starter,
+        work,
+        done,
+    );
 }
 
 /// Posts `msg` to the app window from any thread.
@@ -1079,6 +1067,10 @@ impl App {
                         system::updates::check(&mut r, system::updates::CURRENT)
                     },
                     |info| {
+                        let info = info.unwrap_or_else(|message| UpdateInfo::Failed {
+                            message,
+                            releases_url: None,
+                        });
                         with_app(|a| {
                             a.update_cancel = None;
                             let act = a.updates.checked(info);
@@ -1125,6 +1117,10 @@ impl App {
                         })
                     },
                     |info| {
+                        let info = info.unwrap_or_else(|message| UpdateInfo::Failed {
+                            message,
+                            releases_url: None,
+                        });
                         with_app(|a| {
                             a.update_cancel = None;
                             let act = a.updates.downloaded(info);
@@ -1162,7 +1158,7 @@ impl App {
                     |r| {
                         with_app(|a| {
                             a.install_job = false;
-                            let r = r.and_then(|staged| {
+                            let r = r.and_then(|r| r).and_then(|staged| {
                                 a.finish_install(&staged).inspect_err(|_| {
                                     // Put off (a task started meanwhile):
                                     // the next try starts from the kept file.
@@ -1219,14 +1215,21 @@ impl App {
                 let r = voice::speech_models::refresh(&mut f, &cli, &cli.cancel.0);
                 (r, f)
             },
-            |(r, f)| {
-                let line = r.err().or_else(|| voice::speech_models::status_text(&f));
-                with_app(|a| {
-                    if a.speech_cancel.is_none()
-                        && let Ok(mut g) = a.speech.lock()
-                    {
-                        *g = f;
+            |res| {
+                let (line, f) = match res {
+                    Ok((r, f)) => (r.err().or_else(|| voice::speech_models::status_text(&f)), Some(f)),
+                    Err(e) => (Some(e), None),
+                };
+                with_app(|a| match f {
+                    Some(f) => {
+                        if a.speech_cancel.is_none()
+                            && let Ok(mut g) = a.speech.lock()
+                        {
+                            *g = f;
+                        }
                     }
+                    // Lost: read them again the next time they are listed.
+                    None => a.speech_checked = false,
                 });
                 pages::background_done(line.as_deref());
             },
@@ -1269,9 +1272,14 @@ impl App {
                 });
                 (got, voice::speech_models::ended_text(&f, id, got.is_some()))
             },
-            |(got, text)| {
+            |res| {
+                let lost = res.is_err();
+                let (got, text) = res.unwrap_or_else(|e| (None, e));
                 with_app(|a| {
                     a.speech_cancel = None;
+                    if lost && let Ok(mut g) = a.speech.lock() {
+                        g.cancel(); // the model being downloaded is missing again
+                    }
                     if let Some(id) = got {
                         let mut n = a.settings();
                         let change = voice::speech_models::use_model(&mut n, id);
@@ -1321,7 +1329,7 @@ impl App {
                 r
             },
             move |r| {
-                let line = match r {
+                let line = match r.and_then(|r| r) {
                     Ok(()) => format!("{name} was removed."),
                     Err(e) => e,
                 };
@@ -1358,7 +1366,10 @@ impl App {
             |r| {
                 with_app(|a| {
                     a.install_job = false;
-                    match r.and_then(|staged| a.finish_install(&staged).map(|()| staged.version)) {
+                    match r
+                        .and_then(|r| r)
+                        .and_then(|staged| a.finish_install(&staged).map(|()| staged.version))
+                    {
                         Ok(v) => {
                             a.notice(&format!(
                                 "Freefall quits now; Windows installs Freefall {v} and it opens again."
@@ -1430,6 +1441,7 @@ impl App {
                 )
             },
             |pick| {
+                let Ok(pick) = pick else { return };
                 with_app(|a| {
                     let mut n = a.settings();
                     if store::models::refine_first_model(&mut n, &pick) {
@@ -1495,7 +1507,7 @@ impl App {
             |r| {
                 let line = with_app(|a| {
                     a.chatgpt = None;
-                    match r {
+                    match r.and_then(|r| r) {
                         Ok(()) => {
                             let mut n = a.settings();
                             n.provider = store::models::CHATGPT_PLAN.into();
@@ -1539,7 +1551,7 @@ impl App {
             move || system::first_look::run_with_own_brain(exe, logs, &|| false),
             |r| {
                 with_app(|a| a.first_look_running = false);
-                let line = match r {
+                let line = match r.and_then(|r| r) {
                     Ok(d) => system::first_look::summary(&d),
                     Err(e) => e,
                 };
@@ -2185,8 +2197,11 @@ impl PagesHost for AppPages {
                 let verdict = store::check_key(provider, &key, None, store::default_http().as_ref());
                 (verdict, key)
             },
-            move |(verdict, key)| {
-                let line = key_saved(&account, &key, verdict);
+            move |r| {
+                let line = match r {
+                    Ok((verdict, key)) => key_saved(&account, &key, verdict),
+                    Err(e) => e,
+                };
                 pages::background_done(Some(&line));
             },
         );
@@ -2230,7 +2245,7 @@ impl PagesHost for AppPages {
                     &x.jobs,
                     x.hwnd,
                     || store::agent_cli::agent_cards(&store::agent_cli::account_status),
-                    |cards| pages::background_done(Some(&cards)),
+                    |cards| pages::background_done(Some(&cards.unwrap_or_else(|e| e))),
                 );
                 Ok(Some("Checking the apps you are signed in to\u{2026}".into()))
             })
@@ -2273,6 +2288,7 @@ impl PagesHost for AppPages {
                     a.hwnd,
                     || notes(store::NotesOp::List),
                     |r| {
+                        let r = r.and_then(|r| r);
                         let problem = r.as_ref().err().cloned();
                         with_app(|a| {
                             a.notes_loading = false;
@@ -2378,7 +2394,7 @@ fn note_job(op: store::NotesOp, line: String) -> Result<(), String> {
         move || notes(op),
         move |r| {
             with_app(|a| a.notes = None);
-            let shown = match r {
+            let shown = match r.and_then(|r| r) {
                 Ok(_) => line,
                 Err(e) => e,
             };
