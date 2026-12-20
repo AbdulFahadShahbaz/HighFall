@@ -581,7 +581,10 @@ pub fn chatgpt_sign_in(cancel: &crate::host::Cancel, on_url: &mut dyn FnMut(Stri
         b.cancel();
     });
     let mut offered = false;
-    let code = crate::host::subproc::run_lines(cli_command(&cli, &SIGN_IN_ARGS, &env), &both, &mut |l| {
+    // Codex opens the sign-in page itself: a browser it starts is its
+    // child, and must outlive it (and a cancel) with the user's windows.
+    let cmd = cli_command(&cli, &SIGN_IN_ARGS, &env);
+    let code = crate::host::subproc::run_lines_keeping_windows(cmd, &both, &mut |l| {
         if !offered && let Some(u) = extract_login_url(l) {
             offered = true;
             on_url(u);

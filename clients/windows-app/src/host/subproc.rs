@@ -113,11 +113,48 @@ pub fn brain_cli(
 }
 
 /// [`brain_cli`] for a command built by the caller (stdout and stderr piped).
-pub fn run_lines(mut cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str)) -> Result<i32, String> {
+/// It runs in a job: whatever it started ends with it.
+pub fn run_lines(cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str)) -> Result<i32, String> {
+    run_in_job(cmd, cancel, on_line, false)
+}
+
+/// [`run_lines`] for an interactive sign-in (`codex login`) that opens the
+/// user's browser itself. When it ends (done, cancelled or timed out), it
+/// and its console helpers are ended, but a window app it started, such as
+/// the browser with the user's other windows, keeps running
+/// (`win_job::spared`).
+pub fn run_lines_keeping_windows(cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str)) -> Result<i32, String> {
+    run_in_job(cmd, cancel, on_line, true)
+}
+
+/// How long the output may still come after the process exited: a program
+/// it started and that still holds the pipes must not hold the answer.
+const AFTER_EXIT: Duration = Duration::from_secs(1);
+
+fn run_in_job(
+    mut cmd: Command,
+    cancel: &Cancel,
+    on_line: &mut dyn FnMut(&str),
+    keep_windows: bool,
+) -> Result<i32, String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
-    #[cfg(windows)]
-    let _job = super::win_job::Job::for_child(&child).ok();
+    let job = super::win_job::Job::for_child(&child).ok();
+    // Before the job is closed: in a sign-in's job everything but window
+    // apps ends now, and those are let go; otherwise closing the job
+    // (KILL_ON_JOB_CLOSE) ends everything.
+    let let_go = |job: &Option<super::win_job::Job>| {
+        if let Some(j) = job.as_ref().filter(|_| keep_windows) {
+            j.end_all_but_windows();
+            j.keep_on_close();
+        }
+    };
+    let stop = |child: &mut std::process::Child, job: &Option<super::win_job::Job>| {
+        let_go(job);
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("cancelled".to_string())
+    };
     let (tx, rx) = channel();
     let mut readers = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -127,37 +164,46 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str
         readers.push(pump_lines(err, tx.clone()));
     }
     drop(tx);
+    let mut exited: Option<(std::time::Instant, i32)> = None;
+    let mut streams_done = false;
     loop {
         if cancel.is_cancelled() {
             // The readers end with the streams: a grandchild still holding
-            // them (no job object yet) must not keep Cancel waiting.
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(readers);
-            return Err("cancelled".into());
+            // them must not keep Cancel waiting.
+            return stop(&mut child, &job);
         }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => on_line(&line),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        if !streams_done {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => {
+                    on_line(&line);
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => streams_done = true,
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
         }
-    }
-    // Both streams ended: the process is ending too (or closed them).
-    loop {
-        if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("cancelled".into());
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some((std::time::Instant::now(), status.code().unwrap_or(-1))),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = stop(&mut child, &job);
+                    return Err(format!("{program}: {e}"));
+                }
+            }
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        if let Some((at, code)) = exited
+            && (streams_done || at.elapsed() >= AFTER_EXIT)
+        {
+            let_go(&job);
+            if streams_done {
                 for r in readers {
                     let _ = r.join();
                 }
-                return Ok(status.code().unwrap_or(-1));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{program}: {e}")),
+            return Ok(code);
         }
     }
 }
@@ -238,6 +284,125 @@ mod tests {
         let a = out.iter().position(|l| *l == "progress 10").unwrap();
         let b = out.iter().position(|l| *l == "done").unwrap();
         assert!(a < b, "stdout keeps its order");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy of ping.exe named `name` (unique per test run), patched into
+    /// a window app when `gui`: it opens no window and pings for as long
+    /// as asked, so a test can tell what was spared.
+    #[cfg(windows)]
+    fn ping_copy(dir: &Path, name: &str, gui: bool) -> (std::path::PathBuf, String) {
+        let sys = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let mut b = std::fs::read(sys.join("PING.EXE")).unwrap();
+        if gui {
+            let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+            let at = pe + 24 + 68;
+            b[at..at + 2].copy_from_slice(&crate::host::win_job::SUBSYSTEM_GUI.to_le_bytes());
+        }
+        let image = format!("{name}-{}.exe", std::process::id());
+        let p = dir.join(&image);
+        std::fs::write(&p, b).unwrap();
+        assert_eq!(crate::host::win_job::image_subsystem(&p), Some(if gui { 2 } else { 3 }));
+        (p, image)
+    }
+
+    #[cfg(windows)]
+    fn running(image: &str) -> bool {
+        let out = Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .to_ascii_lowercase()
+            .contains(&image.to_ascii_lowercase())
+    }
+
+    #[cfg(windows)]
+    fn kill_image(image: &str) {
+        let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
+    }
+
+    /// A sign-in stand-in: starts a window app and a console helper (both
+    /// holding its pipes), says "started", then waits `wait` pings.
+    #[cfg(windows)]
+    fn fake_sign_in(dir: &Path, gui: &Path, helper: &Path, wait: u32) -> Command {
+        let bat = dir.join("codex.bat");
+        let s = format!(
+            "@echo off\r\nstart \"\" /b \"{}\" -n 60 127.0.0.1\r\nstart \"\" /b \"{}\" -n 60 127.0.0.1\r\necho started\r\nping -n {wait} 127.0.0.1 >nul\r\nexit /b 0\r\n",
+            gui.display(),
+            helper.display()
+        );
+        std::fs::write(&bat, s).unwrap();
+        let mut cmd = Command::new(&bat);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        no_window(&mut cmd);
+        cmd
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sign_in_leaves_the_browser_it_opened_running() {
+        let dir = scratch("keep-windows");
+        let (gui, gui_image) = ping_copy(&dir, "ffbrowser", true);
+        let (helper, helper_image) = ping_copy(&dir, "ffhelper", false);
+        let start = std::time::Instant::now();
+        let mut seen = vec![];
+        let r = run_lines_keeping_windows(fake_sign_in(&dir, &gui, &helper, 2), &Cancel::new(), &mut |l| {
+            seen.push(l.trim().to_string())
+        });
+        assert_eq!(r, Ok(0));
+        assert!(seen.iter().any(|l| l == "started"), "{seen:?}");
+        // The helpers still hold the pipes: not waited out.
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        std::thread::sleep(Duration::from_millis(300));
+        let (browser, helper_left) = (running(&gui_image), running(&helper_image));
+        kill_image(&gui_image);
+        kill_image(&helper_image);
+        assert!(browser, "the window app outlives the sign-in");
+        assert!(!helper_left, "console helpers end with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancelled_sign_in_ends_the_command_but_not_the_browser() {
+        let dir = scratch("keep-windows-cancel");
+        let (gui, gui_image) = ping_copy(&dir, "ffbrowser2", true);
+        let (helper, helper_image) = ping_copy(&dir, "ffhelper2", false);
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let start = std::time::Instant::now();
+        let r = run_lines_keeping_windows(fake_sign_in(&dir, &gui, &helper, 60), &cancel, &mut |l| {
+            if l.trim() == "started" {
+                c2.cancel();
+            }
+        });
+        assert_eq!(r, Err("cancelled".into()));
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        std::thread::sleep(Duration::from_millis(300));
+        let (browser, helper_left) = (running(&gui_image), running(&helper_image));
+        kill_image(&gui_image);
+        kill_image(&helper_image);
+        assert!(browser, "the window app outlives a cancel");
+        assert!(!helper_left, "the command's console helpers end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_command_takes_everything_it_started_with_it() {
+        let dir = scratch("kill-all");
+        let (gui, gui_image) = ping_copy(&dir, "ffwindow3", true);
+        let (helper, helper_image) = ping_copy(&dir, "ffhelper3", false);
+        let start = std::time::Instant::now();
+        let r = run_lines(fake_sign_in(&dir, &gui, &helper, 2), &Cancel::new(), &mut |_| {});
+        assert_eq!(r, Ok(0));
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        std::thread::sleep(Duration::from_millis(300));
+        let (window, helper_left) = (running(&gui_image), running(&helper_image));
+        kill_image(&gui_image);
+        kill_image(&helper_image);
+        assert!(!window && !helper_left, "the job ends all of it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
