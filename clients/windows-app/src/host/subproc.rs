@@ -149,11 +149,13 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str
 mod tests {
     use super::*;
     use crate::host::logs::tests::scratch;
-    use std::path::PathBuf;
 
     /// A stand-in for the bundled python: a script that prints its own
-    /// lines whatever its arguments, then exits with `code`.
-    fn fake_python(dir: &Path, lines: &[&str], code: i32, slow: bool) -> PathBuf {
+    /// lines whatever its arguments, then exits with `code`. Windows runs
+    /// it through [`brain_cli`]'s own command; elsewhere `sh` reads it (a
+    /// script written and then executed by a threaded test binary can fail
+    /// with "Text file busy"), through [`run_lines`].
+    fn fake_cli(dir: &Path, lines: &[&str], code: i32, slow: bool, args: &[&str]) -> Command {
         #[cfg(windows)]
         {
             let path = dir.join("python.bat");
@@ -167,13 +169,12 @@ mod tests {
             }
             s.push_str(&format!("exit /b {code}\r\n"));
             std::fs::write(&path, s).unwrap();
-            path
+            cli_command(&path, args, &[("X_TEST".into(), "1".into())])
         }
         #[cfg(not(windows))]
         {
-            use std::os::unix::fs::PermissionsExt;
             let path = dir.join("python.sh");
-            let mut s = String::from("#!/bin/sh\n");
+            let mut s = String::new();
             for l in lines {
                 s.push_str(&format!("echo '{l}'\n"));
             }
@@ -183,24 +184,25 @@ mod tests {
             }
             s.push_str(&format!("exit {code}\n"));
             std::fs::write(&path, s).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
+            let mut cmd = Command::new("sh");
+            cmd.arg(&path).args(args);
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd
         }
     }
 
     #[test]
     fn lines_stream_and_the_exit_code_comes_back() {
         let dir = scratch("cli");
-        let py = fake_python(&dir, &["progress 10", "progress 100", "done"], 3, false);
-        let mut seen = Vec::new();
-        let code = brain_cli(
-            &py,
+        let cmd = fake_cli(
+            &dir,
+            &["progress 10", "progress 100", "done"],
+            3,
+            false,
             &["speech-model", "status"],
-            &[("X_TEST".into(), "1".into())],
-            &Cancel::new(),
-            &mut |l| seen.push(l.to_string()),
-        )
-        .unwrap();
+        );
+        let mut seen = Vec::new();
+        let code = run_lines(cmd, &Cancel::new(), &mut |l| seen.push(l.to_string())).unwrap();
         assert_eq!(code, 3);
         let out: Vec<&str> = seen.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
         for want in ["progress 10", "progress 100", "done", "to-stderr"] {
@@ -215,11 +217,11 @@ mod tests {
     #[test]
     fn cancel_kills_the_command() {
         let dir = scratch("cancel");
-        let py = fake_python(&dir, &["started"], 0, true);
+        let cmd = fake_cli(&dir, &["started"], 0, true, &["update", "download"]);
         let cancel = Cancel::new();
         let c2 = cancel.clone();
         let start = std::time::Instant::now();
-        let r = brain_cli(&py, &["update", "download"], &[], &cancel, &mut |l| {
+        let r = run_lines(cmd, &cancel, &mut |l| {
             if l.trim() == "started" {
                 c2.cancel();
             }
@@ -227,6 +229,18 @@ mod tests {
         assert_eq!(r, Err("cancelled".into()));
         assert!(start.elapsed() < Duration::from_secs(20), "not waited out");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cli_command_is_the_brains_module_without_inherited_keys() {
+        let cmd = cli_command(
+            Path::new("python.exe"),
+            &["notes", "--json"],
+            &[("A".into(), "1".into())],
+        );
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["-I", "-B", "-u", "-m", "freefall.cli", "notes", "--json"]);
+        assert!(cmd.get_envs().any(|(k, v)| k == "A" && v.is_some()));
     }
 
     #[test]

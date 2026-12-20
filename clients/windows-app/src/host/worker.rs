@@ -100,8 +100,10 @@ struct Live<T: freefall_client_core::transport::Transport> {
     /// The stop the UI already heard of (so Esc twice is said once).
     stop_said: bool,
     takeover_said: bool,
-    /// client.log entries already looked at.
-    log_seen: usize,
+    /// The last command finished (`ax_focus.after_cmd`). The client's own
+    /// lists (log, said, labels, results) are emptied every turn, so a
+    /// session that lasts all day does not grow.
+    last_cmd: Option<String>,
     /// The last capture error said (said once until it changes).
     capture_error: Option<String>,
 }
@@ -144,32 +146,32 @@ fn frame_to_global(m: &Mapping, x: f64, y: f64) -> (f64, f64) {
     (m.region[0] + x * sx, m.region[1] + y * sy)
 }
 
-/// `ink.draw`'s rect `[x, y, w, h]` in frame pixels: x/y/w/h, or the two
-/// ends of a line or arrow (x1/y1/x2/y2), or a point (x/y).
-pub fn ink_rect(ink: &InkDraw) -> Option<[f64; 4]> {
+/// `ink.draw`'s rect `[x, y, w, h]` in frame pixels, as the Mac app reads
+/// it (`ClientSession.ink`): x and y (0 when absent), w (or twice r, else
+/// 40) and h (else w).
+pub fn ink_rect(ink: &InkDraw) -> [f64; 4] {
     let n = |k: &str| ink.params.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
-    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (n("x1"), n("y1"), n("x2"), n("y2")) {
-        return Some([x1, y1, x2 - x1, y2 - y1]);
-    }
-    let (x, y) = (n("x")?, n("y")?);
-    Some([x, y, n("w").unwrap_or(0.0), n("h").unwrap_or(0.0)])
+    let w = n("w")
+        .or_else(|| {
+            ink.params
+                .get("r")
+                .map(|r| r.as_f64().filter(|v| v.is_finite()).unwrap_or(10.0) * 2.0)
+        })
+        .unwrap_or(40.0);
+    [n("x").unwrap_or(0.0), n("y").unwrap_or(0.0), w, n("h").unwrap_or(w)]
 }
 
 /// The overlay op for `ink.draw`, its rect mapped to global pixels with `m`
-/// (the newest frame); as sent when no frame was sent yet.
+/// (the newest frame). None before any frame was sent (as the Mac app).
 pub fn ink_op(ink: &InkDraw, m: Option<&Mapping>) -> Option<DrawOp> {
     if ink.shape == InkShape::Clear {
         return Some(DrawOp::Clear);
     }
-    let [x, y, w, h] = ink_rect(ink)?;
-    let rect = match m {
-        Some(m) => {
-            let (gx, gy) = frame_to_global(m, x, y);
-            let (ex, ey) = frame_to_global(m, x + w, y + h);
-            [gx, gy, ex - gx, ey - gy]
-        }
-        None => [x, y, w, h],
-    };
+    let m = m?;
+    let [x, y, w, h] = ink_rect(ink);
+    let (gx, gy) = frame_to_global(m, x, y);
+    let (ex, ey) = frame_to_global(m, x + w, y + h);
+    let rect = [gx, gy, ex - gx, ey - gy];
     let shape = serde_json::to_value(ink.shape)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -440,7 +442,15 @@ impl<F: SessionFactory> Worker<F> {
                 message: e,
                 speech_fallback: false,
             }),
-            Err(e) => self.lost(&e),
+            Err(e) => {
+                // The connection is gone: the request waits for the next
+                // session instead of being lost.
+                self.queue.push_front(Queued {
+                    text: text.to_string(),
+                    flags,
+                });
+                self.lost(&e);
+            }
         }
     }
 
@@ -471,7 +481,7 @@ impl<F: SessionFactory> Worker<F> {
                     l.probe.sample(),
                     &l.client.cfg.scope,
                     l.client.frames_held(),
-                    l.client.results.last().map(|r| r.cmd_id.as_str()),
+                    l.last_cmd.as_deref(),
                 );
                 state.drive_consent = Some(false);
                 let _ = l.client.send_client_state(state);
@@ -577,7 +587,7 @@ impl<F: SessionFactory> Worker<F> {
             shown: None,
             stop_said: false,
             takeover_said: false,
-            log_seen: 0,
+            last_cmd: None,
             capture_error: None,
         });
         // memory.set first, then what was typed while connecting.
@@ -624,9 +634,20 @@ impl<F: SessionFactory> Worker<F> {
         } else if !l.client.takeover_pending() {
             l.takeover_said = false;
         }
+        if let Some(r) = l.client.results.last() {
+            l.last_cmd = Some(r.cmd_id.clone());
+        }
+        l.client.results.clear();
+        l.client.said.clear();
+        l.client.labels.clear();
         self.confirm_turn(now);
         self.capture_turn(now);
         self.state_turn(now);
+        // The session's local notes were read (capture_turn): drop them, so
+        // a session that lasts all day does not grow.
+        if let Some(l) = self.live.as_mut() {
+            l.client.log.clear();
+        }
     }
 
     /// Forward a waiting confirmation once, enforce the UI's shorter
@@ -694,10 +715,7 @@ impl<F: SessionFactory> Worker<F> {
         let r = l.client.capture_once();
         // A Private-mode app that closed trips the frame guard for good:
         // reopen (binding the new instance) instead of sharing anything else.
-        let gone = l.client.log[l.log_seen.min(l.client.log.len())..]
-            .iter()
-            .any(|e| e.starts_with("capture stopped"));
-        l.log_seen = l.client.log.len();
+        let gone = l.client.log.iter().any(|e| e.starts_with("capture stopped"));
         match r {
             Ok(_) => l.capture_error = None,
             Err(e) if l.capture_error.as_ref() != Some(&e) => {
@@ -725,7 +743,7 @@ impl<F: SessionFactory> Worker<F> {
             l.probe.sample(),
             &l.client.cfg.scope,
             l.client.frames_held(),
-            l.client.results.last().map(|r| r.cmd_id.as_str()),
+            l.last_cmd.as_deref(),
         );
         state.drive_consent = (l.client.cfg.mode == Mode::Drive).then_some(l.client.cfg.drive_consent);
         let Some(state) = diff_state(&l.last_state, state) else {
@@ -924,6 +942,14 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     const T: Duration = Duration::from_millis(500);
+    const APP: freefall_client_core::privacy::TargetBinding = freefall_client_core::privacy::TargetBinding {
+        pid: 4242,
+        start_time: 1,
+    };
+
+    thread_local! {
+        static HANDLES: std::cell::RefCell<Option<fakes::FakeHandles>> = const { std::cell::RefCell::new(None) };
+    }
 
     #[derive(Clone, Default)]
     struct FakeClock(Arc<AtomicU64>);
@@ -1016,11 +1042,21 @@ mod tests {
             let mut brain = Brain(brain_end);
             brain.say(ev::SESSION_CREATED, json!({"session": "s_1", "brain": "freefall/0.3"}));
             let _ = self.brains.send(brain);
-            let scope = match spec.capture {
-                CaptureChoice::WholeScreen { display } => CaptureScope::FullScreen { display },
-                CaptureChoice::App { .. } => return Err("no app in these tests".into()),
+            let (scope, binding) = match &spec.capture {
+                CaptureChoice::WholeScreen { display } => (CaptureScope::FullScreen { display: *display }, None),
+                CaptureChoice::App { exe } => (
+                    CaptureScope::Private {
+                        display: 1,
+                        binding: APP,
+                        name: exe.clone(),
+                    },
+                    Some(APP),
+                ),
             };
-            let (backends, _) = fakes::backends(None);
+            let (backends, handles) = fakes::backends(binding);
+            // The worker runs on the test's thread: the test reaches the
+            // fakes (Rc, not Send) through a thread local.
+            HANDLES.with(|h| *h.borrow_mut() = Some(handles));
             Ok(Opened {
                 client: Client::new(client_config(spec, scope), client_end, backends),
                 probe: Box::new(StillProbe),
@@ -1445,7 +1481,12 @@ mod tests {
         let mut r = Rig::new("refused", false);
         r.w.handle(text("hello"));
         let (mut b, _) = r.open(spec());
-        assert!(b.closed() || b.drain().is_empty());
+        let after: Vec<String> = b.drain().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            after,
+            ["closed"],
+            "nothing after session.create: no memory, text or frame"
+        );
         let ev = r.events();
         assert!(
             ev.iter()
@@ -1567,6 +1608,69 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_app_that_closes_reopens_private_mode_never_the_full_screen() {
+        let mut s = spec();
+        s.capture = CaptureChoice::App {
+            exe: "FixtureApp".into(),
+        };
+        s.mode = Mode::Background;
+        let mut r = Rig::new("private", true);
+        let (mut b, create) = r.open(s);
+        assert_eq!(
+            (create["capture"].as_str(), create["target_app"].as_str()),
+            (Some("app"), Some("FixtureApp"))
+        );
+        b.expect(ev::MEMORY_SET);
+        r.ticks(1);
+        assert!(
+            b.drain().iter().any(|(k, _)| k == ev::FRAME_META),
+            "the app's first frame"
+        );
+        r.events();
+        // The app exits: the guard trips, no frame goes out, the session reopens.
+        HANDLES.with(|h| h.borrow().as_ref().unwrap().alive.borrow_mut().clear());
+        r.clock.advance(1000);
+        r.ticks(1);
+        assert!(
+            !b.drain().iter().any(|(k, _)| k == "media"),
+            "no frame from a closed app"
+        );
+        let ev = r.events();
+        assert!(
+            ev.iter().any(|e| matches!(e, HostEvent::Notice(n) if n == TARGET_GONE)),
+            "{ev:?}"
+        );
+        assert!(!r.w.is_open());
+        r.clock.advance(1000);
+        r.ticks(1);
+        let mut b2 = r.brain();
+        let again = b2.expect(ev::SESSION_CREATE);
+        assert_eq!(again["capture"], "app", "Private mode again, never the screen");
+        b2.expect(ev::MEMORY_SET);
+        assert!(
+            r.events()
+                .iter()
+                .any(|e| matches!(e, HostEvent::Notice(n) if n == RECONNECTED))
+        );
+    }
+
+    #[test]
+    fn a_failed_send_keeps_the_request_for_the_next_session() {
+        let mut r = Rig::new("resend", true);
+        let (b, _) = r.open(spec());
+        drop(b);
+        // The client has not noticed yet: the send fails, the text waits.
+        r.w.handle(text("do not lose me"));
+        assert!(!r.w.is_open());
+        r.clock.advance(1000);
+        r.ticks(1);
+        let mut b2 = r.brain();
+        b2.expect(ev::SESSION_CREATE);
+        b2.expect(ev::MEMORY_SET);
+        assert_eq!(b2.expect(ev::INPUT_TEXT_APPEND)["text"], "do not lose me");
+    }
+
+    #[test]
     fn pure_helpers() {
         assert_eq!(shown_countdown(30.0, 10), 10);
         assert_eq!(shown_countdown(2.2, 10), 3);
@@ -1574,7 +1678,7 @@ mod tests {
         assert_eq!(shown_countdown(f64::NAN, 5), 0);
         assert!(counts_as_yes(ConfirmSource::Key) && !counts_as_yes(ConfirmSource::Stop));
         let ink: InkDraw = serde_json::from_value(
-            json!({"shape": "arrow", "params": {"x1": 0, "y1": 0, "x2": 50, "y2": 25}, "ttl_ms": 900, "color": "#fff"}),
+            json!({"shape": "arrow", "params": {"x": 0, "y": 0, "w": 50, "h": 25}, "ttl_ms": 900, "color": "#fff"}),
         )
         .unwrap();
         let m = Mapping {
@@ -1594,8 +1698,15 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        let no_rect: InkDraw = serde_json::from_value(json!({"shape": "text", "params": {}})).unwrap();
-        assert!(ink_op(&no_rect, None).is_none());
+        // The Mac app's defaults: w from r (or 40), h from w.
+        let dot: InkDraw =
+            serde_json::from_value(json!({"shape": "circle", "params": {"x": 2, "y": 4, "r": 5}})).unwrap();
+        assert_eq!(ink_rect(&dot), [2.0, 4.0, 10.0, 10.0]);
+        let bare: InkDraw = serde_json::from_value(json!({"shape": "text", "params": {"text": "hi"}})).unwrap();
+        assert_eq!(ink_rect(&bare), [0.0, 0.0, 40.0, 40.0]);
+        assert!(ink_op(&bare, None).is_none(), "no frame yet: nothing to map to");
+        let clear: InkDraw = serde_json::from_value(json!({"shape": "clear", "params": {}})).unwrap();
+        assert!(matches!(ink_op(&clear, None), Some(DrawOp::Clear)));
         let e = draw_event("moved", vec!["d1".into()], false).unwrap();
         assert_eq!(e.ids.unwrap(), ["d1"]);
         assert_eq!(e.by, Some(DrawBy::Client));
