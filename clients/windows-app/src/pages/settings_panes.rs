@@ -1484,6 +1484,20 @@ pub fn clean_note(text: &str) -> Result<String, String> {
     Ok(one)
 }
 
+/// The values behind a drop-down, kept by control id: a reload replaces
+/// the list it filled before, so a pick maps to the list on screen.
+pub fn remember_values<T>(kept: &mut Vec<(u16, Vec<T>)>, id: u16, values: Vec<T>) {
+    match kept.iter_mut().find(|(k, _)| *k == id) {
+        Some(slot) => slot.1 = values,
+        None => kept.push((id, values)),
+    }
+}
+
+/// The value at `index` of the drop-down `id`.
+pub fn value_at<T: Clone>(kept: &[(u16, Vec<T>)], id: u16, index: usize) -> Option<T> {
+    kept.iter().find(|(k, _)| *k == id)?.1.get(index).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1765,5 +1779,19 @@ mod tests {
             status_text(&ConnStatus::Unreachable("no brain".into())),
             "Not reachable: no brain"
         );
+    }
+
+    #[test]
+    fn a_reloaded_list_replaces_the_values_behind_it() {
+        // The Voice list after the engine changed from system to openai.
+        let mut kept: Vec<(u16, Vec<&str>)> = Vec::new();
+        remember_values(&mut kept, 0x1108, vec!["", "David", "Zira"]);
+        remember_values(&mut kept, 0x1107, vec!["system", "openai"]);
+        remember_values(&mut kept, 0x1108, vec!["", "alloy", "echo", "fable"]);
+        assert_eq!(value_at(&kept, 0x1108, 1), Some("alloy"));
+        assert_eq!(value_at(&kept, 0x1108, 3), Some("fable"));
+        assert_eq!(value_at(&kept, 0x1107, 1), Some("openai"));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(value_at(&kept, 0x1109, 0), None);
     }
 }

@@ -178,7 +178,7 @@ impl Settings {
                     }
                     let labels: Vec<String> = opts.iter().map(|(_, l)| l.clone()).collect();
                     w::combo_fill(c, &labels, sel);
-                    self.values.push((b.id, opts.into_iter().map(|(v, _)| v).collect()));
+                    sp::remember_values(&mut self.values, b.id, opts.into_iter().map(|(v, _)| v).collect());
                 }
                 Kind::Text => w::set_text(c, current.as_str().unwrap_or("")),
                 Kind::Shortcut => {
@@ -237,7 +237,7 @@ impl Settings {
             Kind::Toggle => Some(Value::Bool(w::checked(c))),
             Kind::Fixed(_) | Kind::List(_) => {
                 let i = w::combo_selected(c)?;
-                self.values.iter().find(|(id, _)| *id == b.id)?.1.get(i).cloned()
+                sp::value_at(&self.values, b.id, i)
             }
             Kind::Text => Some(Value::from(w::get_text(c).trim())),
             Kind::Shortcut => {
