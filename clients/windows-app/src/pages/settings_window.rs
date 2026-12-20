@@ -352,7 +352,7 @@ impl Settings {
                     (Some(app), Ok(note)) => self
                         .host
                         .add_note(&app, &note)
-                        .map(|_| Some(format!("Note added for {app}."))),
+                        .map(|_| Some(format!("Adding the note for {app}\u{2026}"))),
                 }
             }
             Action::RemoveNote => {
@@ -361,7 +361,7 @@ impl Settings {
                     Some(app) => self
                         .host
                         .remove_note(&app)
-                        .map(|_| Some(format!("Note for {app} removed."))),
+                        .map(|_| Some(format!("Removing the note for {app}\u{2026}"))),
                     None => Err("Select a note first.".into()),
                 }
             }
@@ -456,4 +456,15 @@ pub fn open_settings(parent: Option<HWND>, pane: Pane, host: Rc<dyn PagesHost>) 
         s.show_pane(hwnd, pane);
     });
     Ok(())
+}
+
+/// Work that finished off the UI thread (a key check, the notes, a
+/// download): shows `line` in the status line of an open Settings window
+/// and reloads the pane's values. None leaves the status as it is.
+pub fn background_done(line: Option<&str>) {
+    let Some(h) = OPEN.with(|o| w::live(o.get())) else { return };
+    if let Some(l) = line {
+        w::set_text(w::item(h, ID_STATUS), l);
+    }
+    w::with_page::<Settings>(h, |s| s.load_values(h));
 }

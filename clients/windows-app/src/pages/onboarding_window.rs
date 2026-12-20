@@ -623,3 +623,16 @@ pub fn open_onboarding(parent: Option<HWND>, host: Rc<dyn PagesHost>, restart: b
     });
     Ok(())
 }
+
+/// Work that finished off the UI thread (the key check): shows `line` in
+/// an open onboarding window and redraws its page (a saved key opens the
+/// next step).
+pub fn background_done(line: Option<&str>) {
+    let Some(h) = OPEN.with(|o| w::live(o.get())) else { return };
+    w::with_page::<Onboarding>(h, |o| {
+        o.show(h);
+        if let Some(l) = line {
+            o.status(h, l);
+        }
+    });
+}

@@ -63,6 +63,7 @@ const WM_APP_BRAIN: u32 = 0x8000 + 18;
 const WM_APP_VOICE: u32 = 0x8000 + 19;
 const WM_APP_OVERLAY: u32 = 0x8000 + 20;
 const WM_APP_LATER: u32 = 0x8000 + 21;
+const WM_APP_JOB: u32 = 0x8000 + 22;
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
 const TICK_MS: u32 = 100;
@@ -70,6 +71,31 @@ const SLOW_MS: u32 = 1000;
 
 /// A queue another thread fills and the UI thread drains on a message.
 type Queue<T> = Arc<Mutex<VecDeque<T>>>;
+
+/// What a finished background job does on the UI thread (with the app
+/// state released: it borrows it itself, and may update pages).
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs `work` on its own thread (a key check over the network, the
+/// brain's CLI, an update download), never on the UI thread, which also
+/// runs the overlay's Stop button and the confirmation pill; then `done`
+/// with the result on the UI thread.
+fn spawn_job<T: Send + 'static>(
+    jobs: &Queue<Job>,
+    hwnd: HWND,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(T) + Send + 'static,
+) {
+    let (q, target) = (jobs.clone(), hwnd.0 as isize);
+    let spawned = std::thread::Builder::new().name("freefall-job".into()).spawn(move || {
+        let r = work();
+        if let Ok(mut g) = q.lock() {
+            g.push_back(Box::new(move || done(r)));
+        }
+        wake(target, WM_APP_JOB);
+    });
+    drop(spawned);
+}
 
 fn queue<T>() -> Queue<T> {
     Arc::new(Mutex::new(VecDeque::new()))
@@ -155,6 +181,12 @@ struct App {
     /// The brain check a lost session asked for (its ticket), and when.
     revive: Option<u64>,
     revive_at: u64,
+    /// Background jobs' results for the UI thread.
+    jobs: Queue<Job>,
+    /// The app notes (`freefall notes --json list`), read off the UI
+    /// thread; None: not read yet or changed.
+    notes: Option<Vec<(String, String)>>,
+    notes_loading: bool,
 }
 
 thread_local! {
@@ -415,6 +447,9 @@ impl App {
             menu_open: false,
             revive: None,
             revive_at: 0,
+            jobs: queue(),
+            notes: None,
+            notes_loading: false,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -1413,6 +1448,9 @@ impl PagesHost for AppPages {
         }
     }
 
+    /// Checks the key with its provider on a worker thread (up to the
+    /// HTTP timeouts, never on the UI thread), then saves it; the open
+    /// Settings or onboarding window shows the outcome.
     fn save_key(&self, account: &str, key: &str) -> Result<String, String> {
         let key = store::vault::clean_key(key)?;
         let provider = store::providers()
@@ -1420,25 +1458,21 @@ impl PagesHost for AppPages {
             .find(|p| p.key_account == Some(account))
             .map(|p| p.name)
             .unwrap_or("OpenAI");
-        let verdict = store::check_key(provider, &key, None, store::default_http().as_ref());
-        let line = match verdict {
-            store::KeyVerdict::Refused(why) => return Err(why),
-            store::KeyVerdict::Good => "Saved in Credential Manager.",
-            store::KeyVerdict::Limited => "Saved in Credential Manager. The key works but is over its limit.",
-            store::KeyVerdict::NoAnswer => "Saved in Credential Manager. It could not be checked now.",
-            store::KeyVerdict::NotVerified => "Saved in Credential Manager (not checked).",
-        };
-        with_app(|a| {
-            a.vault.set(account, &key)?;
-            // The brain gets keys at start: restart it when it needs this one.
-            let s = a.settings();
-            if app::brain_spec(&s).key_accounts.iter().any(|k| k == account) {
-                a.start_brain();
-            }
-            Ok::<(), String>(())
-        })
-        .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
-        Ok(line.into())
+        let account = account.to_string();
+        let (jobs, hwnd) = with_app(|a| (a.jobs.clone(), a.hwnd)).ok_or("Freefall is busy; try again.")?;
+        spawn_job(
+            &jobs,
+            hwnd,
+            move || {
+                let verdict = store::check_key(provider, &key, None, store::default_http().as_ref());
+                (verdict, key)
+            },
+            move |(verdict, key)| {
+                let line = key_saved(&account, &key, verdict);
+                pages::background_done(Some(&line));
+            },
+        );
+        Ok(format!("Checking the key with {provider}\u{2026}"))
     }
 
     fn action(&self, a: Action) -> Result<Option<String>, String> {
@@ -1486,20 +1520,44 @@ impl PagesHost for AppPages {
         store::set_login_item(on, &exe)
     }
 
+    /// The notes read last; the first call (and one after a change)
+    /// reads them off the UI thread and the pane reloads when they come.
     fn app_notes(&self) -> Vec<(String, String)> {
-        notes(store::NotesOp::List).unwrap_or_default()
+        with_app(|a| {
+            if a.notes.is_none() && !a.notes_loading {
+                a.notes_loading = true;
+                spawn_job(
+                    &a.jobs,
+                    a.hwnd,
+                    || notes(store::NotesOp::List),
+                    |r| {
+                        let problem = r.as_ref().err().cloned();
+                        with_app(|a| {
+                            a.notes_loading = false;
+                            a.notes = Some(r.unwrap_or_default());
+                        });
+                        pages::background_done(problem.as_deref());
+                    },
+                );
+            }
+            a.notes.clone().unwrap_or_default()
+        })
+        .unwrap_or_default()
     }
 
     fn add_note(&self, app: &str, note: &str) -> Result<(), String> {
-        notes(store::NotesOp::Add {
-            app: app.to_string(),
-            text: note.to_string(),
-        })
-        .map(|_| ())
+        let line = format!("Note added for {app}.");
+        note_job(
+            store::NotesOp::Add {
+                app: app.to_string(),
+                text: note.to_string(),
+            },
+            line,
+        )
     }
 
     fn remove_note(&self, app: &str) -> Result<(), String> {
-        notes(store::NotesOp::Remove { app: app.to_string() }).map(|_| ())
+        note_job(store::NotesOp::Remove { app: app.to_string() }, format!("Note for {app} removed."))
     }
 
     fn recipients(&self) -> (Vec<String>, String) {
@@ -1539,14 +1597,64 @@ impl PagesHost for AppPages {
     }
 }
 
-/// `freefall notes --json ...` through the brain's python.
+/// The key check's verdict: save the key (and restart the brain when it
+/// needs this key), and the line to show.
+fn key_saved(account: &str, key: &str, verdict: store::KeyVerdict) -> String {
+    let line = match verdict {
+        store::KeyVerdict::Refused(why) => return why,
+        store::KeyVerdict::Good => "Saved in Credential Manager.",
+        store::KeyVerdict::Limited => "Saved in Credential Manager. The key works but is over its limit.",
+        store::KeyVerdict::NoAnswer => "Saved in Credential Manager. It could not be checked now.",
+        store::KeyVerdict::NotVerified => "Saved in Credential Manager (not checked).",
+    };
+    let saved = with_app(|a| {
+        a.vault.set(account, key)?;
+        // The brain gets keys at start: restart it when it needs this one.
+        let s = a.settings();
+        if app::brain_spec(&s).key_accounts.iter().any(|k| k == account) {
+            a.start_brain();
+        }
+        Ok::<(), String>(())
+    })
+    .unwrap_or_else(|| Err("Freefall is busy; try again.".into()));
+    match saved {
+        Ok(()) => line.into(),
+        Err(e) => format!("Not saved: {e}"),
+    }
+}
+
+/// A notes change off the UI thread; the pane shows `line` (or the error)
+/// and reads the notes again.
+fn note_job(op: store::NotesOp, line: String) -> Result<(), String> {
+    let (jobs, hwnd) = with_app(|a| (a.jobs.clone(), a.hwnd)).ok_or("Freefall is busy; try again.")?;
+    spawn_job(
+        &jobs,
+        hwnd,
+        move || notes(op),
+        move |r| {
+            with_app(|a| a.notes = None);
+            let shown = match r {
+                Ok(_) => line,
+                Err(e) => e,
+            };
+            pages::background_done(Some(&shown));
+        },
+    );
+    Ok(())
+}
+
+/// How long `freefall notes` may take before it is stopped.
+const NOTES_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `freefall notes --json ...` through the brain's python (off the UI
+/// thread, stopped after [`NOTES_WAIT`]).
 fn notes(op: store::NotesOp) -> Result<Vec<(String, String)>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let python = crate::host::brain_manager::find_python(&exe).ok_or("Notes need the bundled brain.")?;
     let args = store::notes_args(op);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut out = String::new();
-    crate::host::brain_cli(&python, &args, &[], &crate::host::Cancel::new(), &mut |l| {
+    crate::host::brain_cli(&python, &args, &[], &crate::host::Cancel::after(NOTES_WAIT), &mut |l| {
         out.push_str(l);
         out.push('\n');
     })?;
@@ -1632,6 +1740,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             run_pending();
         }
         WM_APP_LATER => run_pending(),
+        WM_APP_JOB => match with_app(|a| drain(&a.jobs)) {
+            Some(done) => {
+                for j in done {
+                    j();
+                }
+                run_pending();
+            }
+            None => busy(msg),
+        },
         WM_HOTKEY => {
             with_app(|a| a.on_hotkey(w));
             run_pending();

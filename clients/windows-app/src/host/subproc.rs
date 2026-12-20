@@ -31,6 +31,18 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// Cancels by itself after `wait` (a deadline for a command that must
+    /// not hang, such as `notes --json`).
+    pub fn after(wait: Duration) -> Self {
+        let c = Cancel::new();
+        let flag = c.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            flag.cancel();
+        });
+        c
+    }
 }
 
 /// The arguments before the subcommand: isolated, no bytecode, unbuffered,
@@ -149,6 +161,16 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, on_line: &mut dyn FnMut(&str
 mod tests {
     use super::*;
     use crate::host::logs::tests::scratch;
+
+    #[test]
+    fn a_deadline_cancels_by_itself() {
+        let c = Cancel::after(Duration::from_millis(10));
+        let start = std::time::Instant::now();
+        while !c.is_cancelled() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(c.is_cancelled());
+    }
 
     /// A stand-in for the bundled python: a script that prints its own
     /// lines whatever its arguments, then exits with `code`. Windows runs

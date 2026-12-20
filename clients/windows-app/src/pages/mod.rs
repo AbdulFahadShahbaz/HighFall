@@ -43,6 +43,14 @@ pub use settings_window::open_settings;
 #[cfg(windows)]
 pub use win::page_message;
 
+/// Work done off the UI thread finished: the open Settings and onboarding
+/// windows show `line` and read their values again.
+#[cfg(windows)]
+pub fn background_done(line: Option<&str>) {
+    settings_window::background_done(line);
+    onboarding_window::background_done(line);
+}
+
 use crate::contracts::{AppSettings, ConnStatus, HostCommand, SettingsChange};
 use settings_panes::OptionList;
 
@@ -64,7 +72,8 @@ pub trait PagesHost {
         Vec::new()
     }
     /// Checks a key with its provider and saves it in Credential Manager
-    /// (never read back): a line to show.
+    /// (never read back): a line to show now. The check runs off the UI
+    /// thread; its outcome comes through `background_done`.
     fn save_key(&self, _account: &str, _key: &str) -> Result<String, String> {
         Err("Keys cannot be saved yet.".into())
     }
