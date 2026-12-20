@@ -108,6 +108,8 @@ pub struct Feedback {
     /// When it goes by itself (ended stages).
     until: Option<u64>,
     level: f32,
+    /// The loudest level of this press (for the app's log).
+    peak: f32,
     /// Some sound came while the keys were held.
     sound: bool,
     /// The keys are down (a press that may not be listening).
@@ -135,6 +137,11 @@ impl Feedback {
 
     pub fn stage(&self) -> Option<Stage> {
         self.stage
+    }
+
+    /// The loudest level of the last press, 0..1.
+    pub fn peak(&self) -> f32 {
+        self.peak
     }
 
     /// A request is under way (not just a lingering line).
@@ -207,6 +214,7 @@ impl Feedback {
         self.kind = Some(Kind::Talk);
         self.heard = None;
         self.level = 0.0;
+        self.peak = 0.0;
         self.sound = false;
         if *conn == ConnStatus::Ready {
             self.set(Stage::Listening, LISTENING, now);
@@ -235,6 +243,7 @@ impl Feedback {
             return;
         }
         self.level = lv.clamp(0.0, 1.0);
+        self.peak = self.peak.max(self.level);
         if self.level >= SOUND_LEVEL {
             self.sound = true;
             if self.text != LISTENING {
@@ -471,6 +480,8 @@ mod tests {
         );
         f.level(0.6, 1_040);
         assert_eq!(f.view().unwrap().level, Some(0.6));
+        f.level(0.2, 1_080);
+        assert_eq!(f.peak(), 0.6);
         // Sound came: no quiet warning later.
         assert!(!f.tick(3_000));
         assert_eq!(text(&f), LISTENING);

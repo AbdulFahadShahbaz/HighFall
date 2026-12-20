@@ -527,6 +527,7 @@ impl App {
         app.apply_visibility(&s);
         app.write_status();
         if let Some(e) = hooks_note {
+            app.diag(&format!("keyboard hook failed: {e}"));
             app.notice(&format!(
                 "Freefall cannot watch the keyboard, so the talk shortcut and Esc twice do not work yet: {e}"
             ));
@@ -793,6 +794,7 @@ impl App {
         // recording): neither the companion nor the model shows that error,
         // the request line says "Transcribing on this PC…" instead.
         if self.voice.on_host_event(&e) {
+            self.diag("the brain has no speech-to-text: transcribing on this PC");
             self.model.feedback.transcribing_here(now_ms);
             self.push_feedback();
             return;
@@ -831,10 +833,20 @@ impl App {
         self.push_feedback();
     }
 
+    /// One line in Logs/app.log: what push to talk did, so a live test
+    /// shows where a press stopped (levels and states only, never words or
+    /// audio).
+    fn diag(&self, words: &str) {
+        let _ = system::crash_log::note(&self.paths.logs, words);
+    }
+
     /// The request line (shell::feedback) to the companion. With no
     /// companion, a failure goes to a balloon once.
     fn push_feedback(&mut self) {
         let alert = self.model.feedback.take_alert();
+        if let Some(a) = &alert {
+            self.diag(&format!("request failed: {a}"));
+        }
         let view = self.model.feedback.view();
         match self.overlay.as_mut() {
             Some(o) => o.set_feedback(view),
@@ -872,6 +884,7 @@ impl App {
         for e in drain(&self.voice_q) {
             match e {
                 VoiceEvent::Listening(on) => {
+                    self.diag(if on { "microphone open" } else { "microphone closed" });
                     self.model.set_listening(on);
                     if let Some(o) = self.overlay.as_mut() {
                         o.set_mic_open(on);
@@ -908,10 +921,20 @@ impl App {
             return;
         }
         let problem = self.model.problem.clone();
+        self.diag(&format!("talk pressed; brain: {}", self.model.status_text()));
         self.model
             .feedback
             .talk_down(&self.model.status, problem.as_deref(), now());
         self.push_feedback();
+    }
+
+    /// The talk keys (or the mic button) came up.
+    fn feedback_talk_up(&mut self) {
+        self.model.feedback.talk_up(now());
+        self.diag(&format!(
+            "talk released; loudest level {:.2}",
+            self.model.feedback.peak()
+        ));
     }
 
     fn on_overlay(&mut self) {
@@ -943,7 +966,7 @@ impl App {
                 // One click is a whole press: never latched (talk.rs toggle).
                 let was_listening = self.voice.listening();
                 if was_listening {
-                    self.model.feedback.talk_up(now());
+                    self.feedback_talk_up();
                 } else if !self.model.task_running() {
                     self.feedback_talk_down();
                 }
@@ -1064,7 +1087,7 @@ impl App {
                         self.feedback_talk_down();
                         voice::TalkInput::ChordDown
                     } else {
-                        self.model.feedback.talk_up(now());
+                        self.feedback_talk_up();
                         voice::TalkInput::ChordUp { pointer: cursor() }
                     };
                     if let Err(e) = self.voice.on_talk(input) {
