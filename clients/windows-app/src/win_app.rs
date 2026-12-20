@@ -204,6 +204,8 @@ struct App {
     speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
     speech_cancel: Option<crate::host::Cancel>,
     speech_checked: bool,
+    /// A speech model being removed (after the brain lets go of it).
+    speech_removal: Option<voice::speech_models::PendingRemoval>,
     /// "Use my ChatGPT plan" in progress: its Stop, the sign-in page
     /// Codex printed, and whether a click opened it.
     chatgpt: Option<ChatGptSignIn>,
@@ -503,6 +505,7 @@ impl App {
             speech: Arc::new(Mutex::new(voice::speech_models::SpeechInstall::new())),
             speech_cancel: None,
             speech_checked: false,
+            speech_removal: None,
             chatgpt: None,
             first_look_running: false,
         };
@@ -559,6 +562,11 @@ impl App {
     }
 
     fn on_brain(&mut self, (ticket, r): BrainAnswer) {
+        // Any answer from the restart on: the old brain let go of the files
+        // of the speech model being removed.
+        if self.speech_removal.as_mut().is_some_and(|p| p.brain_answered(ticket)) {
+            self.run_speech_removal();
+        }
         // Before the stale check: an answer that replaced the revive ends it.
         let revive = app::revive_answered(&mut self.revive, ticket);
         if self.brain.as_ref().is_some_and(|b| b.latest() != ticket) {
@@ -1240,6 +1248,9 @@ impl App {
         if self.speech_cancel.is_some() {
             return Err("A speech model is already downloading.".into());
         }
+        if self.speech_removal.is_some() {
+            return Err(voice::speech_models::REMOVING.into());
+        }
         let python = self
             .update_python()
             .ok_or("Speech models come with the installed Freefall (its brain).")?;
@@ -1291,28 +1302,48 @@ impl App {
     }
 
     /// Settings > Remove the speech model: stop using it (the brain
-    /// restarts without it), then delete its files.
+    /// restarts without it), then, once the brain thread answered that
+    /// restart (the old brain has exited), delete its files.
     fn remove_speech(&mut self) -> Result<Option<String>, String> {
         let s = self.settings();
         let m = voice::speech_models::named(&s.speech_model).ok_or("No speech model is chosen.")?;
         if self.speech_cancel.is_some() {
             return Err("A speech model is downloading.".into());
         }
-        let python = self
-            .update_python()
-            .ok_or("Speech models come with the installed Freefall (its brain).")?;
+        if self.speech_removal.is_some() {
+            return Err(voice::speech_models::REMOVING.into());
+        }
+        if self.update_python().is_none() {
+            return Err("Speech models come with the installed Freefall (its brain).".into());
+        }
         let mut n = s.clone();
         let _ = voice::speech_models::use_model(&mut n, "");
+        let before = self.brain.as_ref().map(BrainService::latest);
         self.save(n, SettingsChange::Restart, PageEffect::None)?;
+        let after = self.brain.as_ref().map(BrainService::latest);
+        let mut pending = voice::speech_models::PendingRemoval::new(m, before, after);
+        let now = pending.start_now();
+        self.speech_removal = Some(pending);
+        if now {
+            self.run_speech_removal();
+        }
+        Ok(Some(format!("Removing {}\u{2026}", m.name)))
+    }
+
+    /// The remove command of [`Self::remove_speech`], on a job thread.
+    fn run_speech_removal(&mut self) {
+        let Some(p) = self.speech_removal.clone() else { return };
+        let Some(python) = self.update_python() else {
+            self.speech_removal = None;
+            return;
+        };
         let shared = self.speech.clone();
         let start = shared.lock().map(|f| f.clone()).unwrap_or_default();
-        let (id, name) = (m.id, m.name);
+        let (id, name) = (p.id, p.name);
         spawn_job(
             &self.jobs,
             self.hwnd,
             move || {
-                // The brain restarting without the model lets go of its files.
-                std::thread::sleep(std::time::Duration::from_secs(2));
                 let mut f = start;
                 let cli = BrainCli {
                     python,
@@ -1327,6 +1358,7 @@ impl App {
                 r
             },
             move |r| {
+                with_app(|a| a.speech_removal = None);
                 let line = match r.and_then(|r| r) {
                     Ok(()) => format!("{name} was removed."),
                     Err(e) => e,
@@ -1334,7 +1366,6 @@ impl App {
                 pages::background_done(Some(&line));
             },
         );
-        Ok(Some(format!("Removing {name}\u{2026}")))
     }
 
     /// "Go back to vX" (offered after the new build's brain failed twice).
@@ -2080,6 +2111,11 @@ impl PagesHost for AppPages {
 
     fn save(&self, new: AppSettings, change: SettingsChange, effect: PageEffect) -> Result<(), String> {
         with_app(|a| {
+            if let Some(why) =
+                voice::speech_models::refused_while_removing(a.speech_removal.is_some(), &a.settings(), &new)
+            {
+                return Err(why.to_string());
+            }
             // A speech model that is not here yet is downloaded first; it
             // is saved (and the brain restarted) once it is ready.
             let flow = a.speech.lock().map(|f| f.clone()).unwrap_or_default();

@@ -432,6 +432,60 @@ pub fn voice_kept_local(s: &AppSettings) -> bool {
     s.voice_local || named(&s.speech_model).is_some()
 }
 
+/// Why a speech-model change waits while a model is being removed.
+pub const REMOVING: &str = "A speech model is being removed; try again in a moment.";
+
+/// Settings > Remove the speech model, under way: the brain restarts
+/// without the model first (it lets go of the files), then the files go.
+/// While it is set, no model is downloaded, chosen or removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRemoval {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// The brain request of the restart (its ticket); the files go once
+    /// the brain thread answered it or a later one. None: no brain of the
+    /// app's to wait for.
+    pub after: Option<u64>,
+    started: bool,
+}
+
+impl PendingRemoval {
+    /// `before` and `after`: the brain's newest ticket before and after the
+    /// settings were saved (a restart asked for one more).
+    pub fn new(m: &LocalSpeechModel, before: Option<u64>, after: Option<u64>) -> Self {
+        PendingRemoval {
+            id: m.id,
+            name: m.name,
+            after: after.filter(|a| Some(*a) != before),
+            started: false,
+        }
+    }
+
+    /// The remove command may start now (once): nothing to wait for.
+    pub fn start_now(&mut self) -> bool {
+        self.start_if(self.after.is_none())
+    }
+
+    /// The brain thread answered `ticket`: the old brain has exited.
+    pub fn brain_answered(&mut self, ticket: u64) -> bool {
+        self.start_if(self.after.is_some_and(|t| ticket >= t))
+    }
+
+    fn start_if(&mut self, ready: bool) -> bool {
+        if self.started || !ready {
+            return false;
+        }
+        self.started = true;
+        true
+    }
+}
+
+/// A settings change refused while `removing`: any change of the speech
+/// model (it could pick the model whose files are going).
+pub fn refused_while_removing(removing: bool, old: &AppSettings, new: &AppSettings) -> Option<&'static str> {
+    (removing && old.speech_model != new.speech_model).then_some(REMOVING)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +710,33 @@ mod tests {
         s.voice_language = "--evil".into();
         assert_eq!(stt_args(&s), (Some(LOCAL_STT.into()), None));
         assert!(voice_kept_local(&s));
+    }
+
+    #[test]
+    fn a_removal_waits_for_the_restart_and_blocks_model_changes() {
+        let m = named("whisper:small").unwrap();
+        // The brain restarted for the save (ticket 4 -> 5).
+        let mut r = PendingRemoval::new(m, Some(4), Some(5));
+        assert!(!r.start_now(), "the brain still has the files");
+        assert!(!r.brain_answered(4), "an older answer");
+        assert!(r.brain_answered(5));
+        assert!(!r.brain_answered(6), "once");
+        // A later answer also means the old brain is gone.
+        let mut r = PendingRemoval::new(m, Some(4), Some(5));
+        assert!(r.brain_answered(7));
+        // No brain of the app's (or no restart): at once.
+        assert!(PendingRemoval::new(m, None, None).start_now());
+        let mut r = PendingRemoval::new(m, Some(4), Some(4));
+        assert!(r.start_now());
+        assert!(!r.start_now());
+
+        let old = AppSettings::default();
+        let mut picked = old.clone();
+        picked.speech_model = m.id.into();
+        assert_eq!(refused_while_removing(true, &old, &picked), Some(REMOVING));
+        assert_eq!(refused_while_removing(false, &old, &picked), None);
+        let mut other = old.clone();
+        other.voice_on = !old.voice_on;
+        assert_eq!(refused_while_removing(true, &old, &other), None);
     }
 }
