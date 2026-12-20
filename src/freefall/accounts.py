@@ -25,6 +25,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,7 +120,8 @@ def find(cli: AgentCLI, env: dict[str, str] | None = None, home: Path | None = N
         if folder in seen or not chatgpt._safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = chatgpt.trusted_executable(os.path.join(folder, cli.binary))
+        binary = cli.binary + (".exe" if sys.platform == "win32" else "")  # never a .cmd shim
+        found = chatgpt.trusted_executable(os.path.join(folder, binary))
         if found:
             return found
     return None
@@ -137,6 +139,7 @@ def run_status(argv: list[str], env: dict[str, str], cwd: str, timeout: float = 
             env=env,
             cwd=cwd,
             start_new_session=True,
+            **chatgpt._popen_flags(),
         )
     except OSError:
         return None

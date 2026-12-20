@@ -40,13 +40,15 @@ import atexit
 import json
 import os
 import re
+import platform
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
-from .. import __version__
+from .. import __version__, winacl
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
@@ -54,8 +56,8 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
+    'Freefall grammar from your instructions (for example: press enter, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
@@ -119,7 +121,11 @@ _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _V1_APPROVALS = {"execCommandApproval", "applyPatchApproval"}
 _V2_APPROVALS = {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}
 
-SIGN_IN_HINT = "Run `codex login` in Terminal and choose Sign in with ChatGPT."
+SIGN_IN_HINT = (
+    "Run `codex login` in a terminal (PowerShell) and choose Sign in with ChatGPT."
+    if sys.platform == "win32"
+    else "Run `codex login` in Terminal and choose Sign in with ChatGPT."
+)
 INSTALL_HINT = (
     "Freefall could not find a trusted Codex CLI. Install it yourself (see developers.openai.com/codex), "
     "run `codex login`, or set codex_bin / FREEFALL_CODEX_BIN to its absolute path."
@@ -166,11 +172,40 @@ def codex_error(prefix: str, err: Any, model: str | None) -> str:
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
 _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+# A console program started from the tray app's brain opens no window.
+CREATE_NO_WINDOW = 0x0800_0000
+MISSING = "it does not exist"
+# Short: the brain caps an error at 300 characters, with its own prefix.
+UNTRUSTED_HINT = (
+    "Freefall will not run the Codex CLI it found, because another account could change it ({why}). "
+    "Reinstall Codex so only you and administrators can change it."
+)
 
 
-def _candidate_dirs(home: Path) -> list[str]:
+def _windows() -> bool:
+    return sys.platform == "win32"
+
+
+def _popen_flags() -> dict[str, Any]:
+    return {"creationflags": CREATE_NO_WINDOW} if _windows() else {}
+
+
+def _env_get(env: Any, key: str) -> str:
+    """`env[key]`; on Windows names compare without case (Path, PATH)."""
+    if key in env:
+        return env[key] or ""
+    if _windows():
+        for k, v in env.items():
+            if k.upper() == key.upper():
+                return v or ""
+    return ""
+
+
+def _candidate_dirs(home: Path, env: Any = None) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if _windows():
+        return _windows_candidate_dirs(home, os.environ if env is None else env)
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -184,62 +219,216 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _windows_candidate_dirs(home: Path, env: Any) -> list[str]:
+    """Windows install folders: the Codex installer (per user, then for all
+    users), npm's global folder (a native codex.exe ships inside its package),
+    WinGet's links, Cargo, Scoop, Bun and Volta."""
+    local, roaming = [home / "AppData/Local"], [home / "AppData/Roaming"]
+    for key, found in (("LOCALAPPDATA", local), ("APPDATA", roaming)):
+        value = _env_get(env, key)
+        if value and os.path.isabs(value) and Path(value) not in found:
+            found.append(Path(value))
+    dirs = [d / "Programs/OpenAI/Codex/bin" for d in local]
+    for key in ("ProgramFiles", "ProgramW6432"):
+        value = _env_get(env, key)
+        if value and os.path.isabs(value):
+            dirs.append(Path(value) / "OpenAI/Codex/bin")
+    dirs += [d / "npm" for d in roaming]
+    dirs += [d / "Microsoft/WinGet/Links" for d in local]
+    dirs += [home / ".cargo/bin", home / "scoop/shims", home / ".bun/bin", home / ".volta/bin"]
+    out: list[str] = []
+    for d in dirs:
+        if str(d) not in out:
+            out.append(str(d))
+    return out
+
+
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return (
-            "Freefall could not find a trusted Codex CLI because file ownership checks "
-            "are unavailable on this platform. Choose another provider."
-        )
+    """Why no CLI can be trusted on this platform, or None: POSIX owners and
+    modes, or Windows owners and access lists, must be readable."""
+    if hasattr(os, "getuid") or (_windows() and winacl.available()):
+        return None
+    return (
+        "Freefall could not find a trusted Codex CLI because file ownership checks "
+        "are unavailable on this platform. Choose another provider."
+    )
+
+
+def untrusted_reason(path: Path) -> str | None:
+    """Why someone other than this user or an administrator could change
+    `path`, in plain words, or None when nobody else can."""
+    if ownership_issue():
+        return "file ownership checks are unavailable"
+    if _windows():
+        return winacl.untrusted(str(path))
+    try:
+        st = path.stat()
+    except OSError:
+        return "it cannot be read"
+    if st.st_uid not in (0, os.getuid()):
+        return "it is owned by another user"
+    if st.st_mode & 0o002:
+        return "anyone can write to it"
+    if st.st_mode & 0o020 and st.st_gid not in _TRUSTED_GIDS:
+        return "its group can write to it"
     return None
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
-    if ownership_issue():
-        return False
+    """Owned by root or this user, not writable by others (or by a group that
+    is not wheel/admin). On Windows: owned by this user, SYSTEM,
+    Administrators or TrustedInstaller, and no one else may write to it."""
+    return untrusted_reason(path) is None
+
+
+def _executable_issue(path: str | Path) -> str | None:
+    """Why `path` may not run (plain words, naming the file or folder at
+    fault; MISSING when it does not exist), or None when it is an executable
+    file that nobody but root, admins or this user can replace: the file, its
+    folder, and the file and folder a link points to."""
+    p = Path(path)
+    if not p.is_absolute():
+        return f"{p}: it is not an absolute path"
     try:
-        st = path.stat()
-    except OSError:
-        return False
-    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o002:
-        return False
-    return not (st.st_mode & 0o020) or st.st_gid in _TRUSTED_GIDS
+        real = p.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return MISSING
+    if _windows():
+        # Windows runs only real programs here: never a .cmd or .ps1 (cmd.exe
+        # would re-read the arguments), and execute bits mean nothing.
+        if not real.is_file() or real.suffix.lower() != ".exe":
+            return f"{p}: it is not a program (.exe)"
+    elif not real.is_file() or not os.access(real, os.X_OK):
+        return f"{p}: it is not an executable file"
+    for x in dict.fromkeys([p.parent, real, real.parent]):
+        why = untrusted_reason(x)
+        if why:
+            return f"{x}: {why}"
+    return None
 
 
 def trusted_executable(path: str | Path) -> str | None:
     """`path` itself (absolute, unresolved) when it is an executable file that
     nobody but root, admins or this user can replace: the file, its folder,
     and the file and folder a symlink points to. Else None."""
-    p = Path(path)
-    if not p.is_absolute():
-        return None
+    return str(Path(path)) if _executable_issue(path) is None else None
+
+
+def _scoop_target(shim: str) -> str | None:
+    """The program a Scoop shim runs (`path = "C:\\...\\codex.exe"` in codex.shim)."""
     try:
-        real = p.resolve(strict=True)
-    except (OSError, RuntimeError):
+        text = Path(shim).read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
-        return None
-    if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
-        return str(p)
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip().lower() == "path":
+            return value.strip().strip('"') or None
     return None
 
 
-def _path_dirs(env: dict[str, str]) -> list[str]:
+def _npm_native(folder: str) -> list[str]:
+    """The native codex.exe inside an npm install of @openai/codex whose
+    `codex.cmd` shim is in `folder` (npm's global folder holds node_modules).
+    Freefall runs that program directly, never the shim."""
+    arch = {"AMD64": "x86_64", "X86_64": "x86_64", "ARM64": "aarch64", "AARCH64": "aarch64"}.get(
+        platform.machine().upper()
+    )
+    if not arch:
+        return []
+    triple = f"{arch}-pc-windows-msvc"
+    pkg = "codex-win32-x64" if arch == "x86_64" else "codex-win32-arm64"
+    root = Path(folder) / "node_modules" / "@openai"
+    tail = Path("vendor") / triple / "codex" / "codex.exe"
+    found = [root / "codex" / tail, root / "codex" / "node_modules" / "@openai" / pkg / tail, root / pkg / tail]
+    return [str(p) for p in found if p.is_file()]
+
+
+def _programs_in(folder: str) -> tuple[list[str], list[str]]:
+    """(candidate programs named codex in `folder`, reasons some were refused)."""
+    if not _windows():
+        return [os.path.join(folder, "codex")], []
+    out: list[str] = []
+    refused: list[str] = []
+    exe, shim = os.path.join(folder, "codex.exe"), os.path.join(folder, "codex.shim")
+    if os.path.isfile(exe) and os.path.isfile(shim):
+        # A Scoop shim runs whatever codex.shim names: trust that file, then
+        # run its target directly (checked like any other program).
+        why = untrusted_reason(Path(shim))
+        target = _scoop_target(shim)
+        if why:
+            refused.append(f"{shim}: {why}")
+        elif target and os.path.isabs(target):
+            out.append(target)
+    elif os.path.lexists(exe):
+        out.append(exe)
+    if any(os.path.isfile(os.path.join(folder, n)) for n in ("codex.cmd", "codex.ps1", "codex")):
+        out += [p for p in _npm_native(folder) if p not in out]
+    return out, refused
+
+
+def _path_dirs(env: Any) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = None
     out = []
-    for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+    for entry in _env_get(env, "PATH").split(os.pathsep):
+        if _windows():
+            entry = entry.strip().strip('"')
+        if not entry or not os.path.isabs(entry) or os.path.normcase(os.path.realpath(entry)) == cwd:
             continue
         out.append(entry)
     return out
 
 
-def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
+def locate_codex(config: Any = None, env: Any = None, home: Path | None = None) -> tuple[str | None, str]:
+    """(absolute path to the user's Codex CLI or None, why a Codex that was
+    found is not used: "" when none was refused). Looks only; never installs.
+    See `find_codex`."""
+    issue = ownership_issue()
+    if issue:
+        return None, issue
+    env = os.environ if env is None else env
+    explicit = (getattr(config, "codex_bin", "") or _env_get(env, "FREEFALL_CODEX_BIN") or "").strip()
+    if explicit:
+        p = os.path.expanduser(explicit)
+        if not Path(p).is_absolute():  # on Windows a path without a drive (/x/codex) is relative
+            return None, ""
+        if _windows() and Path(p).suffix.lower() in (".cmd", ".ps1", ""):
+            natives = _npm_native(os.path.dirname(p))  # an npm shim named directly
+            p = natives[0] if natives else p
+        why = _executable_issue(p)
+        if why is None:
+            return str(Path(p)), ""
+        return None, "" if why == MISSING else UNTRUSTED_HINT.format(why=why)
+    seen: set[str] = set()
+    refused: list[str] = []
+    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
+        key = os.path.normcase(folder)
+        if key in seen:
+            continue
+        seen.add(key)
+        names, skipped = _programs_in(folder)
+        refused += skipped
+        names = [n for n in names if os.path.lexists(n)]
+        if not names:
+            continue
+        folder_issue = untrusted_reason(Path(folder))
+        if folder_issue:
+            refused.append(f"{folder}: {folder_issue}")
+            continue
+        for name in names:
+            why = _executable_issue(name)
+            if why is None:
+                return name, ""
+            if why != MISSING:
+                refused.append(why)
+    return None, UNTRUSTED_HINT.format(why=refused[0]) if refused else ""
+
+
+def find_codex(config: Any = None, env: Any = None, home: Path | None = None) -> str | None:
     """Absolute path to the user's Codex CLI, or None. Looks only; never installs.
 
     An explicit `codex_bin` / FREEFALL_CODEX_BIN must be an absolute path to
@@ -247,23 +436,9 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     folders come first, then absolute PATH folders (empty, relative and
     current-folder entries are skipped). Every candidate must pass
     `trusted_executable`. Callers keep the returned path and use it for every
-    Codex command they run."""
-    if ownership_issue():
-        return None
-    env = os.environ if env is None else env
-    explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
-    if explicit:
-        p = os.path.expanduser(explicit)
-        return trusted_executable(p) if os.path.isabs(p) else None
-    seen: set[str] = set()
-    for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
-            continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
-    return None
+    Codex command they run. On Windows only a real codex.exe runs: an npm
+    `codex.cmd` shim is followed to the native program in its package."""
+    return locate_codex(config, env, home)[0]
 
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
@@ -289,20 +464,61 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+# Windows also needs these to start a program, find the profile (~/.codex is
+# under USERPROFILE) and reach the network (Winsock and TLS need SystemRoot).
+# Names compare without case.
+_WIN_ENV_KEEP = {
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "COMSPEC",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+}
 
 
-def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
+def _kept(name: str) -> bool:
+    if name in _ENV_KEEP or name.startswith("LC_"):
+        return True
+    return _windows() and (name.upper() in _WIN_ENV_KEEP or name.upper() in {k.upper() for k in _ENV_KEEP})
+
+
+def child_env(codex: str, env: Any = None, home: Path | None = None) -> dict[str, str]:
     """A trimmed environment for Codex. PATH holds only trusted folders: where
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
-    folders = [
-        os.path.dirname(codex),
-        os.path.dirname(os.path.realpath(codex)),
-        *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
-    ]
+    out = {k: v for k, v in env.items() if _kept(k) and k.upper() != "PATH"}
+    if _windows():
+        root = _env_get(env, "SYSTEMROOT") or r"C:\Windows"
+        system = [os.path.join(root, "System32"), root, os.path.join(root, "System32", "Wbem")]
+        folders = [os.path.dirname(codex), os.path.dirname(os.path.realpath(codex)), *system]
+    else:
+        folders = [
+            os.path.dirname(codex),
+            os.path.dirname(os.path.realpath(codex)),
+            *_candidate_dirs(home or Path.home()),
+            *_SYSTEM_PATH,
+        ]
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
@@ -319,10 +535,13 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             argv,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
             cwd=str(Path.home()),
+            **_popen_flags(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -491,9 +710,12 @@ class ProcessTransport(Transport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
+                **_popen_flags(),
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
+        except NotImplementedError as exc:  # an event loop that cannot run child processes
+            raise ProviderError("could not start the Codex CLI (this event loop cannot run programs)") from exc
         _LIVE_PIDS.add(self.proc.pid)
         self._err_task = asyncio.create_task(self._drain_stderr())
 
@@ -750,6 +972,7 @@ class ChatGPTProvider:
         model: str = "",
         *,
         codex_bin: str | None = None,
+        codex_issue: str = "",
         workdir: str | None = None,
         effort: str = "low",
         argv: list[str] | None = None,
@@ -759,6 +982,7 @@ class ChatGPTProvider:
         self.model = "" if model in ("", "default") else model
         self.name = f"chatgpt:{self.model or 'default'}"
         self.codex_bin = codex_bin
+        self.codex_issue = codex_issue  # why a Codex that was found is not used
         self.workdir = workdir
         self.effort = effort
         self._argv = argv
@@ -769,7 +993,7 @@ class ChatGPTProvider:
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
-                raise ProviderError(ownership_issue() or INSTALL_HINT)
+                raise ProviderError(ownership_issue() or self.codex_issue or INSTALL_HINT)
             self._argv = launch_argv(self.codex_bin)
         return self._argv
 
@@ -954,9 +1178,11 @@ class ChatGPTProvider:
 
 def create(model: str, config: Any) -> ChatGPTProvider:
     data_dir = Path(getattr(config, "data_dir", "") or Path.home() / ".freefall").expanduser()
+    codex, issue = locate_codex(config)
     return ChatGPTProvider(
         model,
-        codex_bin=find_codex(config),
+        codex_bin=codex,
+        codex_issue=issue,
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=getattr(config, "codex_effort", "low"),
     )

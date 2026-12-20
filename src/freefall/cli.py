@@ -720,13 +720,15 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     CLI's own output, and Codex's credential files are never opened."""
     from .providers import chatgpt
 
-    codex = (find or chatgpt.find_codex)(cfg)
+    codex, refused = (find(cfg), "") if find else chatgpt.locate_codex(cfg)
     selected = split_spec(cfg.provider)[0] in ("chatgpt", "codex")
     if not codex:
         if chatgpt.ownership_issue():
             line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
             fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
             return line, fix if selected else None
+        if refused:
+            return "Codex CLI found but not trusted (others could change it)", refused if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
             chatgpt.INSTALL_HINT if selected else None,
