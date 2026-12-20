@@ -5,6 +5,8 @@
 //!   Send) and serves many tasks; HostCommand in, HostEvent out.
 //! - [`factory`]: how a session is opened ([`SessionFactory`]); the Windows
 //!   one is `win_factory::WinFactory`.
+//! - [`hooks_owner`]: the input hooks, started once at app startup and
+//!   reused by every session.
 //! - [`cadence`], [`reconnect`], [`state_poll`]: when to look, when to
 //!   retry, when `client.state` changed.
 //! - [`consent_bridge`]: the disclosure before the first frame.
@@ -20,6 +22,7 @@ pub mod cadence;
 pub mod consent_bridge;
 pub mod env;
 pub mod factory;
+pub mod hooks_owner;
 pub mod logs;
 pub mod reconnect;
 pub mod state_poll;

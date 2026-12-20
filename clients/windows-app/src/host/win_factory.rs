@@ -1,14 +1,14 @@
 //! The Windows session factory: on the session thread it initialises COM
 //! (MTA) once, binds the shared app in Private mode, builds the real
 //! backends (Windows.Graphics.Capture with the app's password mask and the
-//! frame gate, UI Automation, SendInput, the process probe), keeps the
-//! low-level input hooks for the whole run, connects to the brain and sets
-//! the app's seams (overlay, launcher, clipboard).
+//! frame gate, UI Automation, SendInput, the process probe), reuses the
+//! app's low-level input hooks (started at app startup, `hooks_owner`),
+//! connects to the brain and sets the app's seams (overlay, launcher,
+//! clipboard).
 //!
 //! Compiled on Windows only and never run by the tests (it touches the
 //! live desktop); every rule it applies is in `factory` and tested there.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use freefall_client_core::Client;
@@ -20,6 +20,7 @@ use freefall_windows::win::monitor::{KeyEdge, Monitor};
 use freefall_windows::win::{self, ax::WinAx, input::WinInput, probe::WinProbe};
 
 use super::factory::{HeldMirror, Opened, SessionFactory, app_display, client_config};
+use super::hooks_owner::{Forwarding, HookOwner, SessionTap};
 use super::win_state::WinStateProbe;
 use crate::contracts::{CaptureChoice, SessionSpec};
 
@@ -35,6 +36,24 @@ pub type FilterMaker = Box<dyn Fn() -> FrameFilter + Send>;
 /// send on a channel.
 pub type KeyObserver = Box<dyn Fn(KeyEdge) + Send>;
 
+impl Forwarding for Monitor {
+    fn set_forwarding(&self, on: bool) {
+        Monitor::set_forwarding(self, on);
+    }
+    fn discard(&self) {
+        let _ = self.drain();
+    }
+}
+
+/// The app's hooks with its key observer: started at app startup and kept
+/// for the app's lifetime (one monitor per process).
+pub fn app_hooks(observer: std::sync::Arc<dyn Fn(KeyEdge) + Send + Sync>) -> HookOwner<Monitor> {
+    HookOwner::new(Box::new(move || {
+        let o = observer.clone();
+        Monitor::start_with_keys(Box::new(move |e| o(e)))
+    }))
+}
+
 /// The frame gate's heartbeat: one value for the app (system::seams).
 pub use crate::system::seams::HEARTBEAT_MS;
 /// How long the WebSocket connect may take.
@@ -46,33 +65,15 @@ pub struct WinFactory {
     pub opener: Option<OpenerMaker>,
     pub clipboard: Option<ClipboardMaker>,
     pub filter: Option<FilterMaker>,
-    /// Taken when the hooks start (once per run).
-    pub keys: Option<KeyObserver>,
+    /// The app's hooks ([`app_hooks`]); without them the first session
+    /// starts plain ones (no key edges) and keeps them for the run.
+    pub hooks: Option<HookOwner<Monitor>>,
     inited: bool,
-    monitor: Option<Arc<Mutex<Monitor>>>,
 }
 
 impl WinFactory {
     pub fn new() -> Self {
         WinFactory::default()
-    }
-
-    /// The hooks, started once and kept between sessions (one monitor per
-    /// process). Input from before this session is dropped.
-    fn monitor(&mut self) -> Result<Arc<Mutex<Monitor>>, String> {
-        if let Some(m) = &self.monitor {
-            if let Ok(g) = m.lock() {
-                let _ = g.drain();
-            }
-            return Ok(m.clone());
-        }
-        let m = match self.keys.take() {
-            Some(observer) => Monitor::start_with_keys(observer)?,
-            None => Monitor::start()?,
-        };
-        let m = Arc::new(Mutex::new(m));
-        self.monitor = Some(m.clone());
-        Ok(m)
     }
 }
 
@@ -125,10 +126,18 @@ impl SessionFactory for WinFactory {
             input: Box::new(input),
             probe: Box::new(WinProbe),
         };
-        let monitor = self.monitor()?;
+        let hooks = self
+            .hooks
+            .get_or_insert_with(|| HookOwner::new(Box::new(Monitor::start)))
+            .ensure()?;
         let transport = WsTransport::connect(&spec.brain_url, CONNECT_WAIT)?;
         let mut client = Client::new(cfg, transport, backends);
-        client.set_user_monitor(Box::new(move || monitor.lock().map(|m| m.drain()).unwrap_or_default()));
+        // Input from before this session is dropped; the session hears the
+        // user until its client is dropped (the tap then stops forwarding).
+        let tap = SessionTap::open(hooks);
+        client.set_user_monitor(Box::new(move || {
+            tap.hooks().lock().map(|m| m.drain()).unwrap_or_default()
+        }));
         if spec.features.draw
             && let Some(make) = &self.overlay
         {

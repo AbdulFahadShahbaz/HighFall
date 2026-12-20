@@ -172,6 +172,9 @@ struct App {
     voice_q: Queue<VoiceEvent>,
     voice_out: bool,
     keys_rx: Receiver<KeyEdge>,
+    /// The low-level hooks, owned for the app's lifetime (sessions reuse
+    /// them through the factory's clone).
+    _hooks: crate::host::hooks_owner::HookOwner<freefall_windows::win::monitor::Monitor>,
     router: KeyRouter,
     later: VecDeque<Later>,
     elevation: system::elevation::ElevationWatch,
@@ -380,15 +383,20 @@ impl App {
         let shared = overlay.as_ref().map(|o| o.shared());
 
         // Key edges from the hook thread: a channel send and a wake only.
+        // The hooks start now and live as long as the app (the Mac's global
+        // monitor): the talk chord, Esc and Esc twice work before any
+        // session opens. Sessions reuse them.
         let (keys_tx, keys_rx) = channel::<KeyEdge>();
         let keys_tx = Mutex::new(keys_tx);
-        let mut factory = WinFactory::new();
-        factory.keys = Some(Box::new(move |e| {
+        let hooks = crate::host::win_factory::app_hooks(std::sync::Arc::new(move |e| {
             if let Ok(tx) = keys_tx.lock() {
                 let _ = tx.send(e);
             }
             wake(target, WM_APP_KEYS);
         }));
+        let hooks_note = hooks.ensure().err();
+        let mut factory = WinFactory::new();
+        factory.hooks = Some(hooks.clone());
         if let Some(shared) = shared {
             let s2 = draw_sink.clone();
             factory.overlay = Some(Box::new(move || {
@@ -482,6 +490,7 @@ impl App {
             voice_q,
             voice_out,
             keys_rx,
+            _hooks: hooks,
             router: KeyRouter::new(s.companion.talk),
             later: VecDeque::new(),
             elevation: Default::default(),
@@ -507,6 +516,11 @@ impl App {
         app.apply_shortcuts(&s);
         app.refresh_recent();
         app.apply_visibility(&s);
+        if let Some(e) = hooks_note {
+            app.notice(&format!(
+                "Freefall cannot watch the keyboard, so the talk shortcut and Esc twice do not work yet: {e}"
+            ));
+        }
         Ok(app)
     }
 

@@ -31,6 +31,9 @@ static KEYS: OnceLock<Mutex<Option<KeyObserver>>> = OnceLock::new();
 static MODS: Mutex<ModTracker> = Mutex::new(ModTracker(0));
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
+/// Whether user events go to the session channel ([`Monitor::set_forwarding`]).
+/// Key edges and the user-input count do not depend on it.
+static FORWARD: AtomicBool = AtomicBool::new(true);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 
 fn now() -> f64 {
@@ -62,6 +65,9 @@ fn forward(e: Option<UserEvent>, talk_key: bool) {
         && hooks::counts_as_user_input(e)
     {
         USER_INPUT.fetch_add(1, Ordering::SeqCst);
+    }
+    if !FORWARD.load(Ordering::SeqCst) {
+        return;
     }
     if let (Some(e), Some(sink)) = (e, SINK.get())
         && let Ok(guard) = sink.lock()
@@ -182,6 +188,16 @@ impl Monitor {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
         Ok(Monitor { rx, thread })
+    }
+
+    /// Whether user events are kept for [`drain`](Self::drain). An app
+    /// that keeps the hooks for its whole run (for its key edges) turns
+    /// this off while no session reads them, so they never pile up.
+    pub fn set_forwarding(&self, on: bool) {
+        FORWARD.store(on, Ordering::SeqCst);
+        if !on {
+            while self.rx.try_recv().is_ok() {}
+        }
     }
 
     /// Everything the user did since the last call. If the hook thread died,
