@@ -550,6 +550,10 @@ pub(crate) mod win {
         usize::try_from(send(hwnd, CB_GETCURSEL, 0, 0)).ok()
     }
 
+    pub fn combo_select(hwnd: HWND, i: usize) {
+        send(hwnd, CB_SETCURSEL, i, 0);
+    }
+
     /// A drop-down's list is open.
     pub fn combo_dropped(hwnd: HWND) -> bool {
         send(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0

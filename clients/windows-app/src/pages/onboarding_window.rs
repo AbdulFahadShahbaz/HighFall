@@ -663,6 +663,8 @@ pub fn background_done(line: Option<&str>) {
             .into_iter()
             .chain([ID_PROVIDER, ID_ACCOUNT])
             .find(|id| w::focused() == w::item(h, *id));
+        // The key account picked for the typed key stays picked.
+        let account = w::combo_selected(w::item(h, ID_ACCOUNT)).and_then(|i| o.accounts.get(i).cloned());
         let typed: Vec<(u16, String)> = TYPED
             .into_iter()
             .filter(|id| !w::item(h, *id).is_invalid())
@@ -675,6 +677,9 @@ pub fn background_done(line: Option<&str>) {
                 if !c.is_invalid() {
                     w::set_text(c, &text);
                 }
+            }
+            if let Some(i) = account.and_then(|a| o.accounts.iter().position(|x| *x == a)) {
+                w::combo_select(w::item(h, ID_ACCOUNT), i);
             }
             if let Some(id) = focus {
                 w::set_focus(w::item(h, id));
