@@ -378,6 +378,38 @@ mod tests {
         ));
     }
 
+    /// The PCM of a 24 kHz mono s16 WAVE file (its `data` chunk).
+    fn wave_data(bytes: &[u8]) -> Option<&[u8]> {
+        let mut i = 12;
+        while i + 8 <= bytes.len() {
+            let len = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().ok()?) as usize;
+            if &bytes[i..i + 4] == b"data" {
+                return bytes.get(i + 8..(i + 8 + len).min(bytes.len()));
+            }
+            i += 8 + len + (len & 1);
+        }
+        None
+    }
+
+    /// Windows speech recognition on a recording, with no microphone: a
+    /// 24 kHz mono s16 WAVE named by FREEFALL_SAPI_WAV (make one with
+    /// System.Speech's SpeechSynthesizer). Run by hand:
+    /// `cargo test -p freefall-app sapi_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sapi_probe() {
+        let Ok(path) = std::env::var("FREEFALL_SAPI_WAV") else {
+            eprintln!("set FREEFALL_SAPI_WAV");
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("wave");
+        let pcm = wave_data(&bytes).expect("data chunk");
+        let t0 = std::time::Instant::now();
+        let got = SapiRecognizer.transcribe(pcm, "");
+        eprintln!("sapi: {got:?} in {} ms", t0.elapsed().as_millis());
+        assert!(got.is_ok(), "{got:?}");
+    }
+
     #[test]
     fn language_codes_and_resampling() {
         assert_eq!(sapi_language("en"), Some("409"));
