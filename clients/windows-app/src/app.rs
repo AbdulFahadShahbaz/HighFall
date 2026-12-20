@@ -163,14 +163,21 @@ pub fn memory_text(s: &AppSettings, m: &MemoryStore) -> Option<String> {
 /// model and the cloud voice need.
 pub fn brain_spec(s: &AppSettings) -> BrainSpec {
     let (stt, stt_language) = speech_models::stt_args(s);
-    let live = Some(s.live_provider.trim()).filter(|l| !l.is_empty());
     BrainSpec {
         url: s.brain_url.clone(),
         app_provider: (!s.provider.trim().is_empty()).then(|| models::spec(&s.provider, &s.model)),
         stt,
         stt_language,
-        key_accounts: models::key_accounts(&s.provider, live),
+        key_accounts: brain_key_accounts(s),
     }
+}
+
+/// The vault accounts the brain gets: the model's key, the key of the
+/// Live model live.start names (the default one when the setting is
+/// empty, as the Mac's `LiveProviders.forApp`), and the OpenAI key.
+pub fn brain_key_accounts(s: &AppSettings) -> Vec<String> {
+    let live = crate::host::consent_bridge::live_provider(&s.live_provider);
+    models::key_accounts(&s.provider, Some(&live))
 }
 
 /// What a settings change needs when the brain is someone else's (Start
@@ -584,6 +591,13 @@ mod tests {
         assert_eq!(b.stt_language.as_deref(), Some("de"));
         assert!(b.key_accounts.contains(&"OPENAI_API_KEY".to_string()));
         assert!(b.key_accounts.contains(&"GEMINI_API_KEY".to_string()));
+        // The default Live model (an empty setting) gets its key too: it is
+        // the provider live.start names.
+        s.live_provider.clear();
+        assert!(brain_spec(&s).key_accounts.contains(&"GEMINI_API_KEY".to_string()));
+        s.live_provider = "openai-realtime".into();
+        let keys = brain_spec(&s).key_accounts;
+        assert!(!keys.contains(&"GEMINI_API_KEY".to_string()), "{keys:?}");
         s.provider.clear();
         assert_eq!(
             brain_spec(&s).app_provider,

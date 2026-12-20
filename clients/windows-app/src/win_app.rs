@@ -1951,9 +1951,8 @@ impl PagesHost for AppPages {
                 ("gemini-live".into(), "Gemini Live".into()),
             ],
             OptionList::KeyAccounts => {
-                let live = Some(s.live_provider.trim()).filter(|l| !l.is_empty());
                 let saved = with_app(|a| a.vault.accounts()).unwrap_or_default();
-                store::models::key_accounts(&s.provider, live)
+                app::brain_key_accounts(&s)
                     .into_iter()
                     .map(|acct| {
                         let label = if saved.contains(&acct) {
