@@ -79,47 +79,78 @@ fn forward(e: Option<UserEvent>, talk_key: bool) {
     }
 }
 
+/// Runs a hook's body; a panic is caught (it would abort the process
+/// across the `extern "system"` boundary and take every hook down with
+/// it). The process's panic hook has already noted it.
+fn guarded(body: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+}
+
+/// The lock now, also after a panic poisoned it (the hook's state is a
+/// few flags, still usable), or None when another thread holds it.
+fn try_lock_any<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match m.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
-        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let (edge, held) = match MODS.try_lock() {
-            Ok(mut mods) => {
-                let edge = hooks::key_edge(wparam.0 as u32, k.vkCode, k.flags.0, k.dwExtraInfo, &mut mods);
-                (edge, mods.0)
-            }
-            Err(_) => (None, 0),
-        };
-        if let (Some(edge), Some(keys)) = (edge, KEYS.get())
-            && let Ok(guard) = keys.try_lock()
-            && let Some(observe) = guard.as_ref()
-        {
-            observe(edge);
-        }
-        let talk_key = hooks::is_talk_key(k.vkCode, held, hooks::talk_chord());
-        forward(
-            hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
-            talk_key,
-        );
+        // SAFETY: HC_ACTION, so lparam is the hook's struct.
+        guarded(|| unsafe { keyboard_event(wparam, lparam) });
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// # Safety
+/// For HC_ACTION only: `lparam` points to a KBDLLHOOKSTRUCT.
+unsafe fn keyboard_event(wparam: WPARAM, lparam: LPARAM) {
+    // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
+    let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    let (edge, held) = match try_lock_any(&MODS) {
+        Some(mut mods) => {
+            let edge = hooks::key_edge(wparam.0 as u32, k.vkCode, k.flags.0, k.dwExtraInfo, &mut mods);
+            (edge, mods.0)
+        }
+        None => (None, 0),
+    };
+    if let (Some(edge), Some(keys)) = (edge, KEYS.get())
+        && let Some(guard) = try_lock_any(keys)
+        && let Some(observe) = guard.as_ref()
+    {
+        observe(edge);
+    }
+    let talk_key = hooks::is_talk_key(k.vkCode, held, hooks::talk_chord());
+    forward(
+        hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()),
+        talk_key,
+    );
+}
+
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
-        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        // The point lets the Assistive tolerance measure travel, in pixels
-        // at 100% scale (the hook reports physical pixels).
-        let e = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()).map(|mut e| {
-            e.at = Some(hooks::logical_point(m.pt.x, m.pt.y, dpi_at(m.pt)));
-            e
-        });
-        forward(e, false);
+        // SAFETY: HC_ACTION, so lparam is the hook's struct.
+        guarded(|| unsafe { mouse_event(wparam, lparam) });
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// # Safety
+/// For HC_ACTION only: `lparam` points to a MSLLHOOKSTRUCT.
+unsafe fn mouse_event(wparam: WPARAM, lparam: LPARAM) {
+    // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
+    let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+    // The point lets the Assistive tolerance measure travel, in pixels
+    // at 100% scale (the hook reports physical pixels).
+    let e = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()).map(|mut e| {
+        e.at = Some(hooks::logical_point(m.pt.x, m.pt.y, dpi_at(m.pt)));
+        e
+    });
+    forward(e, false);
 }
 
 /// The DPI of the monitor under `pt`, on the hook thread. The monitor's

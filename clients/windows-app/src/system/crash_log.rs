@@ -2,7 +2,13 @@
 //! started and quit, and any panic (where, on which thread, the message)
 //! written before the process ends. A panic inside a window procedure
 //! aborts the process with no trace otherwise, so a tray icon that simply
-//! vanished leaves its reason here. Never memory contents (F37).
+//! vanished leaves its reason here, with a backtrace. Never memory
+//! contents, keys or tokens (F37).
+//!
+//! [`guard`] runs a window procedure's or a hook's body: a panic there is
+//! caught (it would abort the process across the `extern "system"`
+//! boundary), noted, and answered with the default handling, so one bug
+//! in a message handler no longer takes the whole app down.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +18,13 @@ pub const FILE: &str = "app.log";
 pub const MAX_BYTES: u64 = 256 * 1024;
 /// The longest panic message kept.
 pub const MAX_MESSAGE: usize = 2_000;
+/// The most backtrace kept per panic.
+pub const MAX_BACKTRACE: usize = 8_000;
+
+/// Panics caught by [`guard`] since the app last asked ([`take_caught`]).
+static CAUGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Where [`guard`] notes what it caught (set by [`install`]).
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// One line: the time (Unix ms), then the words.
 pub fn line(unix_ms: u64, words: &str) -> String {
@@ -54,9 +67,34 @@ pub fn note(dir: &Path, words: &str) -> std::io::Result<()> {
     f.write_all(line(now_ms(), words).as_bytes())
 }
 
-/// Every panic from now on is noted in `dir`/app.log, then handled as
-/// before (the earlier hook runs too).
+/// A backtrace as indented lines, cut to [`MAX_BACKTRACE`].
+pub fn backtrace_block(bt: &str) -> String {
+    let mut out = String::new();
+    for l in bt.lines() {
+        if out.len() + l.len() + 5 > MAX_BACKTRACE {
+            out.push_str("    …\n");
+            break;
+        }
+        out.push_str("    ");
+        out.push_str(l.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// Appends raw lines (a backtrace) to `dir`/app.log.
+fn append_block(dir: &Path, block: &str) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(FILE))?;
+    f.write_all(block.as_bytes())
+}
+
+/// Every panic from now on is noted in `dir`/app.log with a backtrace,
+/// then handled as before (the earlier hook runs too).
 pub fn install(dir: PathBuf) {
+    let _ = DIR.set(dir.clone());
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let t = std::thread::current();
@@ -66,8 +104,31 @@ pub fn install(dir: PathBuf) {
             &payload_text(info.payload()),
         );
         let _ = note(&dir, &words);
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let _ = append_block(&dir, &backtrace_block(&bt));
         earlier(info);
     }));
+}
+
+/// Runs `body` (a window procedure's or a hook's); a panic is caught,
+/// noted with `place`, counted for [`take_caught`], and `fallback`
+/// answers instead. The panic hook has already written the panic itself.
+pub fn guard<R>(place: &str, fallback: impl FnOnce() -> R, body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(r) => r,
+        Err(_) => {
+            CAUGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(dir) = DIR.get() {
+                let _ = note(dir, &format!("recovered from a panic in {place}"));
+            }
+            fallback()
+        }
+    }
+}
+
+/// How many panics [`guard`] caught since the last call (the app says so).
+pub fn take_caught() -> u32 {
+    CAUGHT.swap(0, std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -90,6 +151,23 @@ mod tests {
         assert_eq!(payload_text(&*s), "owned");
         let s: Box<dyn std::any::Any + Send> = Box::new(7u8);
         assert_eq!(payload_text(&*s), "(no message)");
+    }
+
+    #[test]
+    fn a_guarded_panic_is_answered_and_counted() {
+        let _ = take_caught();
+        assert_eq!(guard("test", || 0, || 7), 7);
+        assert_eq!(
+            guard("test", || 0, || -> i32 { panic!("boom (expected by this test)") }),
+            0
+        );
+        assert_eq!(take_caught(), 1);
+        assert_eq!(take_caught(), 0);
+        let b = backtrace_block("a\nb  \n");
+        assert_eq!(b, "    a\n    b\n");
+        let long = "x\n".repeat(10_000);
+        let b = backtrace_block(&long);
+        assert!(b.len() <= MAX_BACKTRACE + 10 && b.ends_with("…\n"));
     }
 
     #[test]

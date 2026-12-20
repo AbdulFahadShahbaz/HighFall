@@ -1305,7 +1305,20 @@ mod win {
         apply_view(hwnd, sh);
     }
 
+    /// The window procedure: a panic in a handler is caught and noted
+    /// (app.log) and the message gets the default handling, instead of
+    /// aborting the whole app.
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        crate::system::crash_log::guard(
+            "the command box",
+            // SAFETY: the default handling of the message being handled.
+            || unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            // SAFETY: as called by the system, on this thread.
+            || unsafe { wndproc_body(hwnd, msg, wp, lp) },
+        )
+    }
+
+    unsafe fn wndproc_body(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let Some(sh) = shared(hwnd) else {
             // SAFETY: default handling before the state is set.
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };

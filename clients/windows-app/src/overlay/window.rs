@@ -98,7 +98,20 @@ fn current_input_injected() -> bool {
     by_os || extra == freefall_client_core::safety::EVENT_TAG || freefall_windows::injected::recently_acting(now, 300)
 }
 
+/// The window procedure: a panic in a handler is caught and noted
+/// (app.log) and the message gets the default handling, instead of
+/// aborting the whole app.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::system::crash_log::guard(
+        "the companion overlay",
+        // SAFETY: the default handling of the message being handled.
+        || unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        // SAFETY: as called by the system, on this thread.
+        || unsafe { wndproc_body(hwnd, msg, wp, lp) },
+    )
+}
+
+unsafe fn wndproc_body(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Never take focus from the app the user works in.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),

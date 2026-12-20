@@ -294,7 +294,20 @@ pub(crate) mod win {
         })
     }
 
+    /// The window procedure: a panic in a handler is caught and noted
+    /// (app.log) and the message gets the default handling, instead of
+    /// aborting the whole app.
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        crate::system::crash_log::guard(
+            "a page window",
+            // SAFETY: the default handling of the message being handled.
+            || unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            // SAFETY: as called by the system, on this thread.
+            || unsafe { proc_body(hwnd, msg, wp, lp) },
+        )
+    }
+
+    unsafe fn proc_body(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe {
             if msg == WM_NCCREATE {
                 let cs = &*(lp.0 as *const CREATESTRUCTW);

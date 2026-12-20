@@ -146,8 +146,22 @@ pub struct Worker<F: SessionFactory> {
     /// it records, so the brain never plans from the tail of what was said
     /// (or from what a stop before the session should have cut).
     talk_unheard: bool,
+    /// Commands or ticks that panicked so far ([`Worker::recover`]).
+    panics: u32,
     done: bool,
 }
+
+/// Runs one command or tick; a panic goes to [`Worker::recover`].
+pub fn guarded<F: SessionFactory>(w: &mut Worker<F>, f: impl FnOnce(&mut Worker<F>)) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *w))).is_err() {
+        w.recover();
+    }
+}
+
+/// After this many panics the session stays closed (each one reopened it).
+pub const MAX_PANICS: u32 = 3;
+/// Why the session closed after a panic (the panic is in Logs/app.log).
+pub const INTERNAL_ERROR: &str = "the session hit an internal error (details in Logs/app.log)";
 
 fn point(p: Option<(f64, f64)>) -> Option<Point> {
     p.map(|(x, y)| Point { x, y })
@@ -265,6 +279,7 @@ impl<F: SessionFactory> Worker<F> {
             status: Arc::new(Mutex::new(ConnStatus::Off)),
             queued: Arc::new(AtomicUsize::new(0)),
             talk_unheard: false,
+            panics: 0,
             done: false,
         }
     }
@@ -314,6 +329,31 @@ impl<F: SessionFactory> Worker<F> {
             *g = s.clone();
         }
         self.post(HostEvent::Status(s));
+    }
+
+    /// A command or a tick panicked (the panic hook wrote it to app.log):
+    /// the session closes with its input released, then opens again after
+    /// the backoff, as for a lost connection. After [`MAX_PANICS`] it stays
+    /// closed and says why, so a fault that repeats never loops. The thread
+    /// lives on: a dead worker would drop every later command in silence.
+    pub fn recover(&mut self) {
+        self.panics += 1;
+        if self.panics <= MAX_PANICS {
+            let lost = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lost(INTERNAL_ERROR)));
+            if lost.is_ok() {
+                return;
+            }
+        }
+        // The input first: a session that cannot even close still lets go.
+        if let Some(mut l) = self.live.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.client.release_input()));
+            std::mem::forget(l); // its drop may be what panicked
+        }
+        self.spec = None;
+        self.retry_at = None;
+        self.queue.clear();
+        self.sync_queued();
+        self.set_status(ConnStatus::Unreachable(INTERNAL_ERROR.into()));
     }
 
     /// One command from the UI.
@@ -960,12 +1000,14 @@ impl Host {
                 let mut w = Worker::new(f, sink, clock, consent, opts);
                 w.status = shared;
                 w.queued = shared_queued;
+                // Each command and tick on its own: a panic closes the
+                // session (input released) instead of ending this thread.
                 while !w.is_done() {
                     match rx.recv_timeout(w.wait_hint()) {
                         Ok(c) => {
-                            w.handle(c);
+                            guarded(&mut w, |w| w.handle(c));
                             while let Ok(c) = rx.try_recv() {
-                                w.handle(c);
+                                guarded(&mut w, |w| w.handle(c));
                             }
                         }
                         Err(RecvTimeoutError::Timeout) => {}
@@ -974,7 +1016,7 @@ impl Host {
                     if w.is_done() {
                         break;
                     }
-                    w.tick();
+                    guarded(&mut w, |w| w.tick());
                 }
             })
             .ok();
@@ -1299,6 +1341,33 @@ mod tests {
             spoken: false,
             pointer: None,
         }
+    }
+
+    #[test]
+    fn a_panic_closes_the_session_and_reopens_it_a_few_times_only() {
+        let mut r = Rig::new("panic", true);
+        let (_b, _) = r.open(spec());
+        r.events();
+        guarded(&mut r.w, |_| panic!("a bug in a command"));
+        assert_eq!(
+            statuses(&r.events()),
+            [ConnStatus::Unreachable(plain_reason(INTERNAL_ERROR))],
+            "said, and the session is retried after the backoff"
+        );
+        assert!(r.w.retry_at.is_some() && r.w.spec.is_some());
+        // The worker still takes commands.
+        r.w.handle(HostCommand::Disconnect);
+        assert_eq!(statuses(&r.events()), [ConnStatus::Off]);
+        // A fault that repeats stops the retries.
+        r.w.handle(HostCommand::Connect(spec()));
+        for _ in 0..MAX_PANICS {
+            guarded(&mut r.w, |_| panic!("again"));
+        }
+        assert!(r.w.spec.is_none() && r.w.retry_at.is_none(), "no loop");
+        assert_eq!(
+            r.w.status_handle().lock().unwrap().clone(),
+            ConnStatus::Unreachable(INTERNAL_ERROR.into())
+        );
     }
 
     #[test]

@@ -264,12 +264,13 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
     let args = ctx.args;
     let _ = system::minimal_dumps();
+    let logs = crate::store::paths::paths().logs;
     let Some(_guard) = single_instance::acquire_single_instance(raw) else {
+        let _ = system::crash_log::note(&logs, "a second launch handed over to the running Freefall");
         return 0;
     };
-    // A panic (a window procedure aborts on one) leaves its reason in
-    // Logs/app.log, beside brain.log.
-    let logs = crate::store::paths::paths().logs;
+    // A panic leaves its reason and a backtrace in Logs/app.log, beside
+    // brain.log.
     system::crash_log::install(logs.clone());
     let _ = system::crash_log::note(&logs, &format!("started {}", crate::CLIENT_NAME));
     // SAFETY: once, on this (the UI) thread, before any window: STA for
@@ -283,11 +284,16 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
     TASKBAR_CREATED.store(tray::taskbar_created_message(), std::sync::atomic::Ordering::Relaxed);
     let hwnd = match create_window() {
         Ok(h) => h,
-        Err(_) => return 1,
+        Err(e) => {
+            let _ = system::crash_log::note(&logs, &format!("could not create the main window: {e}"));
+            let _ = crate::shell::notify::toast("Freefall could not start", &e);
+            return 1;
+        }
     };
     let app = match App::new(hwnd, &args) {
         Ok(a) => a,
         Err(e) => {
+            let _ = system::crash_log::note(&logs, &format!("could not start: {e}"));
             let _ = crate::shell::notify::toast("Freefall could not start", &e);
             // SAFETY: our own window.
             unsafe {
@@ -322,6 +328,7 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
         }
     }
     APP.with(|a| a.borrow_mut().take());
+    let _ = system::crash_log::note(&logs, "message loop ended");
     0
 }
 
@@ -1143,6 +1150,11 @@ impl App {
     /// health for voice.out.
     fn on_slow_tick(&mut self) {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
+        // A handler that panicked was caught (and is in app.log): say so,
+        // so a part that stopped working is not a mystery.
+        if system::crash_log::take_caught() > 0 {
+            self.notice("Freefall recovered from an internal error. If something stopped working, quit and open it again (details in Logs/app.log).");
+        }
         self.refresh_voice_out();
         if (self.tray.is_none() || self.tray_lost) && self.slow_ticks % 5 == 0 {
             self.ensure_tray();
@@ -2866,7 +2878,20 @@ fn displays() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The window procedure: a panic in a handler is caught and noted
+/// (app.log) and the message gets the default handling, instead of
+/// aborting the whole app.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    crate::system::crash_log::guard(
+        "the main window",
+        // SAFETY: the default handling of the message being handled.
+        || unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        // SAFETY: as called by the system, on this thread.
+        || unsafe { wndproc_body(hwnd, msg, w, l) },
+    )
+}
+
+unsafe fn wndproc_body(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Each handler either finishes or, when the state is busy (a modal
     // loop inside another handler), posts its wake-up again.
     let busy = |m: u32| wake(hwnd.0 as isize, m);
