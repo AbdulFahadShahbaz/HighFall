@@ -1018,10 +1018,7 @@ impl App {
                     return self.run_update(act);
                 };
                 let mut s = self.settings();
-                s.extra.insert(
-                    system::update_flow::LAST_CHECK_KEY.into(),
-                    serde_json::json!(unix_ms() / 1000),
-                );
+                s.update_last_check = Some(unix_ms() / 1000);
                 let _ = self.store.update(s);
                 spawn_job(
                     &self.jobs,
@@ -1279,10 +1276,7 @@ impl App {
     /// default), from the slow timer.
     fn daily_update_check(&mut self) {
         let s = self.settings();
-        let last = s
-            .extra
-            .get(system::update_flow::LAST_CHECK_KEY)
-            .and_then(serde_json::Value::as_u64);
+        let last = s.update_last_check;
         let act = self.updates.daily(s.update_daily_check, last, unix_ms() / 1000);
         self.run_update(act);
     }

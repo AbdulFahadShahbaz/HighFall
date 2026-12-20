@@ -14,10 +14,6 @@ use super::updates::{
     Offer, Phase, STOP_TASK_FIRST, Trigger, UpdateInfo, menu_enabled, menu_title, next, percent, should_check,
 };
 
-/// Settings `extra` key: when the last check ran (Unix seconds), so the
-/// daily check stays daily across restarts.
-pub const LAST_CHECK_KEY: &str = "updateLastCheck";
-
 /// What the UI does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAct {
