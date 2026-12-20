@@ -30,6 +30,8 @@ pub const MODULE: [&str; 4] = ["-I", "-m", "freefall.cli", "update"];
 
 pub const UNREADABLE: &str = "Freefall could not read the update check's answer. Try again later.";
 pub const STOP_TASK_FIRST: &str = "Stop the current task first. Freefall restarts to install the update.";
+/// An install or "Go back" is already being checked (the second click waits).
+pub const INSTALL_UNDER_WAY: &str = "Freefall is already getting an installer ready.";
 pub const NO_PUBLISHER: &str =
     "This update does not say who signed it for Windows, so it was refused. Download it from the releases page.";
 
@@ -485,6 +487,12 @@ pub struct UpdateState {
     /// The signer `previous_msi` carried: checked again before going back.
     #[serde(default)]
     pub previous_publisher: Option<String>,
+    /// The SHA-256 the signed manifest gave for `installed_msi`.
+    #[serde(default)]
+    pub installed_sha256: String,
+    /// The SHA-256 recorded for `previous_msi`, checked again before going back.
+    #[serde(default)]
+    pub previous_sha256: Option<String>,
     pub launches: u32,
     pub brain_failures: u32,
     pub healthy: bool,
@@ -502,6 +510,7 @@ pub enum Health {
 pub const FAILURES_BEFORE_ROLLBACK: u32 = 2;
 
 /// Keeps the MSIs and the state in one folder (`Updates`).
+#[derive(Debug, Clone)]
 pub struct Installer {
     pub dir: PathBuf,
 }
@@ -536,29 +545,46 @@ impl Installer {
         std::fs::rename(&tmp, self.state_path()).map_err(|e| e.to_string())
     }
 
-    /// Before installing `msi` (verified, signed by `publisher`) over
-    /// `from`: keep it as `kept\<to>.msi`, keep the MSI of `from` if an
-    /// earlier update left it, drop every other kept MSI and the download,
-    /// and write the state.
-    pub fn stage(&self, msi: &Path, from: &str, to: &str, publisher: &str) -> Result<UpdateState, String> {
+    /// Before installing `msi` (verified, signed by `publisher`, with the
+    /// manifest's `sha256`) over `from`: keep it as `kept\<to>.msi`, keep
+    /// the MSI of `from` if an earlier update left it, drop every other
+    /// kept MSI and the download, and write the state. Staging the kept
+    /// file again (an install put off because a task started) leaves it
+    /// where it is and keeps the way back recorded the first time.
+    pub fn stage(
+        &self,
+        msi: &Path,
+        from: &str,
+        to: &str,
+        publisher: &str,
+        sha256: &str,
+    ) -> Result<UpdateState, String> {
         if parse_version(to).is_none() || parse_version(from).is_none() {
             return Err("bad version".into());
         }
         let kept = self.kept_dir();
         std::fs::create_dir_all(&kept).map_err(|e| format!("Could not keep the installer: {e}"))?;
         let installed = kept.join(format!("{to}.msi"));
-        if std::fs::rename(msi, &installed).is_err() {
+        let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        if !same(msi, &installed) && std::fs::rename(msi, &installed).is_err() {
             std::fs::copy(msi, &installed).map_err(|e| format!("Could not keep the installer: {e}"))?;
             let _ = std::fs::remove_file(msi);
         }
         let previous = kept.join(format!("{from}.msi"));
         let previous = previous.is_file().then(|| previous.display().to_string());
-        // The publisher of `from`'s MSI: what the last state said it was.
-        let previous_publisher = self
-            .load()
-            .filter(|s| s.to_version == from)
-            .map(|s| s.installed_publisher)
-            .filter(|p| !p.is_empty());
+        // The signer and hash of `from`'s MSI: what the last state said
+        // they were (or, staging the same update again, what it kept).
+        let prior = self.load();
+        let (previous_publisher, previous_sha256) = match prior {
+            Some(s) if s.to_version == from => (Some(s.installed_publisher), Some(s.installed_sha256)),
+            Some(s) if s.to_version == to && s.from_version == from => (s.previous_publisher, s.previous_sha256),
+            _ => (None, None),
+        };
+        let previous_publisher = previous_publisher.filter(|p| !p.is_empty());
+        let previous_sha256 = previous_sha256.filter(|h| !h.is_empty());
         if let Ok(rd) = std::fs::read_dir(&kept) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
@@ -575,6 +601,8 @@ impl Installer {
             previous_msi: previous,
             installed_publisher: publisher.into(),
             previous_publisher,
+            installed_sha256: sha256.into(),
+            previous_sha256,
             ..Default::default()
         };
         self.save(&s)?;
@@ -633,15 +661,21 @@ impl Installer {
     /// the state was written for offers it (a build already rolled back to
     /// does not offer itself), and only after its brain failed twice. The
     /// recorded signer is still pinned to this Freefall's own before
-    /// anything runs (`install_rollback`).
+    /// anything runs (`prepare_rollback`).
     pub fn rollback(&self, current: &str) -> Option<(String, PathBuf, String)> {
+        self.rollback_state(current)
+            .map(|(v, p, publisher, _)| (v, p, publisher))
+    }
+
+    /// [`Installer::rollback`] with the SHA-256 recorded for the MSI.
+    fn rollback_state(&self, current: &str) -> Option<(String, PathBuf, String, Option<String>)> {
         let s = self.load()?;
         if s.to_version != current || s.healthy || s.brain_failures < FAILURES_BEFORE_ROLLBACK {
             return None;
         }
         let p = self.way_back(&s)?;
         let publisher = s.previous_publisher.filter(|p| !p.is_empty())?;
-        Some((s.from_version, p, publisher))
+        Some((s.from_version, p, publisher, s.previous_sha256))
     }
 
     /// After "Later" or a failed install: the download goes.
@@ -661,22 +695,44 @@ pub struct Busy {
     pub pending_text: bool,
 }
 
-/// The only way to install a downloaded update, in this order: the gate
+/// What the installer must still find when it runs: checked in the app
+/// before staging, and again by the install script, holding the file
+/// against changes, right before msiexec opens it ([`install_script`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expect {
+    /// The signer, pinned to this Freefall's own (`expected_publisher`).
+    pub publisher: String,
+    /// The SHA-256 from the signed manifest, when known.
+    pub sha256: Option<String>,
+}
+
+/// A verified, staged installer waiting for the last gate check and the
+/// scheduled msiexec ([`finish_install`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub version: String,
+    pub msi: PathBuf,
+    pub expect: Expect,
+}
+
+fn sha256_hex(h: &str) -> Option<String> {
+    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
+}
+
+/// The slow half of installing a downloaded update (a job thread: the
+/// signature checks fetch revocation lists), in this order: the gate
 /// (nothing under way), the publisher (the manifest's, pinned to this
 /// running Freefall's own signer: `win_trust::expected_publisher`), the
-/// signature (`verify(msi, publisher)`, normally
-/// `win_trust::verify_msi`), staging (the MSI kept, the way back
-/// recorded), the kept file checked again, then `schedule(kept_msi)`
-/// (normally [`schedule_install`] with this exe). Nothing is staged or
-/// scheduled unless every earlier step passed. On Ok the caller quits.
-pub fn install_downloaded(
+/// signature (`verify(msi, publisher)`, normally `win_trust::verify_msi`),
+/// staging (the MSI kept, the way back recorded), the kept file checked
+/// again. Nothing is staged unless every earlier step passed.
+pub fn prepare_install(
     offer: &Offer,
     busy: Busy,
     inst: &Installer,
     running: &RunningSigner,
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
-    schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
-) -> Result<UpdateState, String> {
+) -> Result<Staged, String> {
     install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
     let path = offer.path.as_deref().filter(|p| is_absolute_msi(p)).ok_or(UNREADABLE)?;
     let claimed = offer
@@ -685,33 +741,87 @@ pub fn install_downloaded(
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .ok_or(NO_PUBLISHER)?;
-    let publisher = &expected_publisher(running, claimed)?;
-    verify(Path::new(path), publisher)?;
-    let state = inst.stage(Path::new(path), &offer.current, &offer.version, publisher)?;
+    let publisher = expected_publisher(running, claimed)?;
+    let sha256 = sha256_hex(&offer.asset.sha256).ok_or(UNREADABLE)?;
+    verify(Path::new(path), &publisher)?;
+    let state = inst.stage(Path::new(path), &offer.current, &offer.version, &publisher, &sha256)?;
     let kept = PathBuf::from(&state.installed_msi);
-    verify(&kept, publisher)?;
-    schedule(&kept)?;
-    Ok(state)
+    verify(&kept, &publisher)?;
+    Ok(Staged {
+        version: offer.version.clone(),
+        msi: kept,
+        expect: Expect {
+            publisher,
+            sha256: Some(sha256),
+        },
+    })
 }
 
-/// "Go back to vX": the same order for the kept MSI of the version before.
-/// (Windows Installer refuses an older MSI over a newer one unless the
-/// package allows downgrades: packaging, P0.)
+/// "Go back to vX", the slow half: the gate, the kept MSI of the version
+/// before (`Installer::rollback`), its recorded signer pinned to this
+/// Freefall's own, the signature. (Windows Installer refuses an older MSI
+/// over a newer one unless the package allows downgrades: packaging, P0.)
+pub fn prepare_rollback(
+    busy: Busy,
+    inst: &Installer,
+    running: &RunningSigner,
+    verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+) -> Result<Staged, String> {
+    install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
+    let (version, msi, recorded, sha256) = inst
+        .rollback_state(CURRENT)
+        .ok_or("The previous version is no longer on this computer.")?;
+    let publisher = expected_publisher(running, &recorded)?;
+    verify(&msi, &publisher)?;
+    Ok(Staged {
+        version,
+        msi,
+        expect: Expect {
+            publisher,
+            sha256: sha256.as_deref().and_then(sha256_hex),
+        },
+    })
+}
+
+/// The quick half, on the UI thread right before quitting: the gate again
+/// (a task may have started while the signature was checked), then
+/// `schedule(msi, expect)` (normally [`schedule_install`] with this exe).
+/// On Ok the caller quits.
+pub fn finish_install(
+    staged: &Staged,
+    busy: Busy,
+    schedule: &mut dyn FnMut(&Path, &Expect) -> Result<(), String>,
+) -> Result<(), String> {
+    install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
+    schedule(&staged.msi, &staged.expect)
+}
+
+/// [`prepare_install`] then [`finish_install`] with the same `busy`.
+pub fn install_downloaded(
+    offer: &Offer,
+    busy: Busy,
+    inst: &Installer,
+    running: &RunningSigner,
+    verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+    schedule: &mut dyn FnMut(&Path, &Expect) -> Result<(), String>,
+) -> Result<Staged, String> {
+    let staged = prepare_install(offer, busy, inst, running, verify)?;
+    finish_install(&staged, busy, schedule)?;
+    Ok(staged)
+}
+
+/// [`prepare_rollback`] then [`finish_install`] with the same `busy`;
+/// Ok is the version going back to.
 pub fn install_rollback(
     busy: Busy,
     inst: &Installer,
     running: &RunningSigner,
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
-    schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
+    schedule: &mut dyn FnMut(&Path, &Expect) -> Result<(), String>,
 ) -> Result<String, String> {
-    install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
-    let (version, msi, recorded) = inst
-        .rollback(CURRENT)
-        .ok_or("The previous version is no longer on this computer.")?;
-    let publisher = expected_publisher(running, &recorded)?;
-    verify(&msi, &publisher)?;
-    schedule(&msi)?;
-    Ok(version)
+    let staged = prepare_rollback(busy, inst, running, verify)?;
+    finish_install(&staged, busy, schedule)?;
+    Ok(staged.version)
 }
 
 // --- Install after exit ---------------------------------------------------
@@ -738,22 +848,54 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// The PowerShell script that waits for this process (`pid`) to exit, runs
-/// msiexec on `msi` with a basic UI (Windows asks for permission: the MSI
-/// is per-machine), logs to `log`, and opens `relaunch` again whatever the
-/// result (a cancelled or failed install leaves the old app, which then
-/// runs again).
-pub fn install_script(pid: u32, msi: &Path, relaunch: &Path, log: &Path) -> String {
+/// The PowerShell script that waits for this process (`pid`) to exit, then
+/// opens `msi` for reading with read-only sharing (from then on nothing can
+/// change, replace or delete it), checks again that it is what the app
+/// verified (`expect`: the manifest's SHA-256, read through that handle,
+/// and a valid Authenticode signature by the pinned publisher), and only
+/// then runs msiexec on it with a basic UI (Windows asks for permission:
+/// the MSI is per-machine), logging to `log`, still holding the file.
+/// Whatever the result it opens `relaunch` again (a refused, cancelled or
+/// failed install leaves the old app, which then runs again); a refusal is
+/// written to `log`. The MSI sits in a folder every program of the user
+/// can write, so the check the app made before quitting is not enough on
+/// its own.
+pub fn install_script(pid: u32, msi: &Path, relaunch: &Path, log: &Path, expect: &Expect) -> String {
     let arg = |s: &str| ps_quote(&format!("\"{s}\""));
+    let sha = expect.sha256.as_deref().and_then(sha256_hex).unwrap_or_default();
     format!(
         "$ErrorActionPreference = 'Continue'\n\
          Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue\n\
+         $msi = {msi_path}\n\
+         $log = {log_path}\n\
+         $app = {app}\n\
+         function Stop-Install([string]$why) {{\n\
+         \x20   Add-Content -LiteralPath $log -Value ('Freefall refused the installer: ' + $why) -ErrorAction SilentlyContinue\n\
+         \x20   Start-Process -FilePath $app -ArgumentList '--background'\n\
+         \x20   exit 1\n\
+         }}\n\
+         function Get-Words([string]$s) {{ ((($s -split '\\s+') | Where-Object {{ $_ }}) -join ' ').ToLowerInvariant() }}\n\
+         try {{ $lock = [System.IO.File]::Open($msi, 'Open', 'Read', 'Read') }} catch {{ Stop-Install 'it could not be opened' }}\n\
+         $want = {sha}\n\
+         if ($want) {{\n\
+         \x20   $got = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($lock)).Replace('-', '')\n\
+         \x20   if ($got -ne $want) {{ $lock.Close(); Stop-Install 'its SHA-256 is not the one the update named' }}\n\
+         }}\n\
+         $sig = Get-AuthenticodeSignature -LiteralPath $msi\n\
+         if ($sig.Status -ne 'Valid') {{ $lock.Close(); Stop-Install ('its signature is ' + $sig.Status) }}\n\
+         $who = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)\n\
+         if ((Get-Words $who) -ne (Get-Words {publisher})) {{ $lock.Close(); Stop-Install ('it is signed by ' + $who) }}\n\
          $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'\n\
          Start-Process -FilePath $msiexec -ArgumentList @('/i', {msi}, '/passive', '/norestart', '/l*v', {log}) -Wait\n\
-         Start-Process -FilePath {app} -ArgumentList '--background'\n",
+         $lock.Close()\n\
+         Start-Process -FilePath $app -ArgumentList '--background'\n",
+        msi_path = ps_quote(&msi.display().to_string()),
+        log_path = ps_quote(&log.display().to_string()),
         msi = arg(&msi.display().to_string()),
         log = arg(&log.display().to_string()),
         app = ps_quote(&relaunch.display().to_string()),
+        sha = ps_quote(&sha),
+        publisher = ps_quote(&expect.publisher),
     )
 }
 
@@ -777,8 +919,9 @@ pub fn install_command(script: &str) -> Vec<String> {
 
 /// Start the installer that runs once this process has exited; the caller
 /// quits right after (stopping the brain and releasing held input first).
-/// `msi` must already be verified (`win_trust::verify_msi`).
-pub fn schedule_install(msi: &Path, relaunch: &Path) -> Result<(), String> {
+/// `msi` must already be verified (`win_trust::verify_msi`); the script
+/// checks it against `expect` again before msiexec ([`install_script`]).
+pub fn schedule_install(msi: &Path, relaunch: &Path, expect: &Expect) -> Result<(), String> {
     if !msi.is_file() {
         return Err("The installer is gone. Check for updates again.".into());
     }
@@ -786,7 +929,7 @@ pub fn schedule_install(msi: &Path, relaunch: &Path) -> Result<(), String> {
         return Err("Freefall cannot find itself to open again after the update.".into());
     }
     let log = msi.with_extension("install.log");
-    let script = install_script(std::process::id(), msi, relaunch, &log);
+    let script = install_script(std::process::id(), msi, relaunch, &log, expect);
     spawn_installer(&install_command(&script))
 }
 
@@ -1120,7 +1263,7 @@ mod tests {
         std::fs::create_dir_all(inst.downloads_dir()).unwrap();
         let dl = inst.downloads_dir().join("Freefall-0.4.0-x64.msi");
         std::fs::write(&dl, b"msi 0.4.0").unwrap();
-        let s = inst.stage(&dl, "0.3.0", "0.4.0", "Freefall Labs").unwrap();
+        let s = inst.stage(&dl, "0.3.0", "0.4.0", "Freefall Labs", SHA).unwrap();
         assert!(s.previous_msi.is_none() && !dl.exists() && !inst.downloads_dir().exists());
         assert_eq!(std::fs::read(&s.installed_msi).unwrap(), b"msi 0.4.0");
         assert_eq!(inst.record_brain(false, "0.4.0"), Health::Watching(1));
@@ -1136,7 +1279,7 @@ mod tests {
         let dl = inst.downloads_dir().join("Freefall-0.5.0-x64.msi");
         std::fs::write(&dl, b"msi 0.5.0").unwrap();
         std::fs::write(dir.join("Updates/kept/0.1.0.msi"), b"old").unwrap();
-        let s = inst.stage(&dl, "0.4.0", "0.5.0", "Freefall Labs").unwrap();
+        let s = inst.stage(&dl, "0.4.0", "0.5.0", "Freefall Labs", SHA).unwrap();
         assert!(s.previous_msi.as_deref().unwrap().ends_with("0.4.0.msi"));
         assert!(!dir.join("Updates/kept/0.1.0.msi").exists(), "older MSIs go");
         inst.record_launch("0.5.0");
@@ -1158,7 +1301,66 @@ mod tests {
         assert_eq!(inst.record_brain(true, "0.5.0"), Health::Confirmed);
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::Confirmed);
         assert_eq!(inst.rollback("0.5.0"), None);
-        assert!(inst.stage(&dl, "0.5", "0.6.0", "Freefall Labs").is_err());
+        assert!(inst.stage(&dl, "0.5", "0.6.0", "Freefall Labs", SHA).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_install_put_off_by_a_task_starts_again_from_the_kept_file() {
+        let dir = scratch("put-off");
+        let inst = Installer::new(dir.join("Updates"));
+        // 0.3.0 came by an update over 0.2.0, whose MSI was kept.
+        std::fs::create_dir_all(inst.kept_dir()).unwrap();
+        std::fs::write(inst.kept_dir().join("0.3.0.msi"), b"msi 0.3.0").unwrap();
+        inst.save(&UpdateState {
+            from_version: "0.2.0".into(),
+            to_version: "0.3.0".into(),
+            installed_msi: inst.kept_dir().join("0.3.0.msi").display().to_string(),
+            installed_publisher: "Freefall Labs".into(),
+            installed_sha256: "b".repeat(64),
+            healthy: true,
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::create_dir_all(inst.downloads_dir()).unwrap();
+        let dl = inst.downloads_dir().join("Freefall-0.4.0-x64.msi");
+        std::fs::write(&dl, b"msi 0.4.0").unwrap();
+        let mut offer = match parse_update_for(&available("0.4.0", Some("Freefall Labs")), "0.3.0").unwrap() {
+            UpdateInfo::Available(o) => o,
+            other => panic!("{other:?}"),
+        };
+        offer.path = Some(dl.display().to_string());
+        let unsigned = RunningSigner::Unsigned;
+        let staged = prepare_install(&offer, Busy::default(), &inst, &unsigned, &mut |_, _| Ok(())).unwrap();
+        // A task started while the signature was checked: nothing runs.
+        let mut scheduled = vec![];
+        let busy = Busy {
+            task: true,
+            ..Default::default()
+        };
+        let r = finish_install(&staged, busy, &mut |p, _| {
+            scheduled.push(p.to_path_buf());
+            Ok(())
+        });
+        assert_eq!(r, Err(STOP_TASK_FIRST.into()));
+        assert!(scheduled.is_empty() && !dl.exists());
+        // The next try starts from the kept file, which stays put, and the
+        // way back recorded the first time is kept.
+        offer.path = Some(staged.msi.display().to_string());
+        let again = prepare_install(&offer, Busy::default(), &inst, &unsigned, &mut |_, _| Ok(())).unwrap();
+        assert_eq!(again, staged);
+        assert_eq!(std::fs::read(&again.msi).unwrap(), b"msi 0.4.0");
+        let st = inst.load().unwrap();
+        assert_eq!(st.previous_publisher.as_deref(), Some("Freefall Labs"));
+        assert_eq!(st.previous_sha256, Some("b".repeat(64)));
+        assert!(st.previous_msi.unwrap().ends_with("0.3.0.msi"));
+        finish_install(&again, Busy::default(), &mut |p, e| {
+            scheduled.push(p.to_path_buf());
+            assert_eq!(e.sha256.as_deref(), Some(SHA));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(scheduled, std::slice::from_ref(&again.msi));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1177,9 +1379,8 @@ mod tests {
             previous_msi: Some(previous.display().to_string()),
             installed_publisher: String::new(),
             previous_publisher: Some("Someone".into()),
-            launches: 0,
             brain_failures: 2,
-            healthy: false,
+            ..Default::default()
         };
         // Any signed MSI elsewhere on disk: never offered.
         inst.save(&forged(&elsewhere, "0.4.0")).unwrap();
@@ -1195,7 +1396,7 @@ mod tests {
         inst.save(&forged(&inst.kept_dir().join("0.4.0.msi"), "0.4.0")).unwrap();
         assert!(inst.rollback(CURRENT).is_some());
         let signed = RunningSigner::Signed("Freefall Labs".into());
-        let r = install_rollback(Busy::default(), &inst, &signed, &mut |_, _| Ok(()), &mut |_| Ok(()));
+        let r = install_rollback(Busy::default(), &inst, &signed, &mut |_, _| Ok(()), &mut |_, _| Ok(()));
         assert!(r.unwrap_err().contains("Someone"), "the recorded signer is pinned");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1207,11 +1408,39 @@ mod tests {
             Path::new("C:\\Users\\O'Brien\\AppData\\Local\\Freefall\\Updates\\kept\\0.4.0.msi"),
             Path::new("C:\\Program Files\\Freefall\\bin\\freefall-app.exe"),
             Path::new("C:\\Users\\O'Brien\\x.log"),
+            &Expect {
+                publisher: "O'Brien Labs".into(),
+                sha256: Some(SHA.to_ascii_uppercase()),
+            },
         );
         assert!(s.contains("Wait-Process -Id 4242"));
+        // The script holds the file (read sharing only), checks the hash
+        // through that handle and the signer, and only then runs msiexec.
+        let at = |w: &str| s.find(w).unwrap_or_else(|| panic!("{w} in {s}"));
+        assert!(at("[System.IO.File]::Open($msi, 'Open', 'Read', 'Read')") < at("ComputeHash($lock)"));
+        assert!(at("ComputeHash($lock)") < at("Get-AuthenticodeSignature -LiteralPath $msi"));
+        assert!(at("Get-AuthenticodeSignature") < at("$msiexec = "));
+        assert!(at("-Wait") < at("$lock.Close()\nStart-Process -FilePath $app"));
+        assert!(s.contains(&format!("$want = '{SHA}'")), "the hash, lower case hex");
+        assert!(s.contains("(Get-Words 'O''Brien Labs')"), "the publisher, quoted");
+        assert!(s.contains("$msi = 'C:\\Users\\O''Brien\\AppData\\Local\\Freefall\\Updates\\kept\\0.4.0.msi'"));
+        // A hash that is not one (an old or forged rollback state) is left
+        // out, never pasted into the script: only the signer is checked.
+        let no_hash = install_script(
+            1,
+            Path::new("C:\\k\\0.3.0.msi"),
+            Path::new("C:\\a.exe"),
+            Path::new("C:\\l.log"),
+            &Expect {
+                publisher: "P".into(),
+                sha256: Some("not hex'; Remove-Item C:\\ -Recurse #".into()),
+            },
+        );
+        assert!(no_hash.contains("$want = ''") && !no_hash.contains("Remove-Item"));
         assert!(s.contains("'\"C:\\Users\\O''Brien\\AppData\\Local\\Freefall\\Updates\\kept\\0.4.0.msi\"'"));
         assert!(s.contains("'/passive', '/norestart'"));
-        assert!(s.contains("Start-Process -FilePath 'C:\\Program Files\\Freefall\\bin\\freefall-app.exe'"));
+        assert!(s.contains("$app = 'C:\\Program Files\\Freefall\\bin\\freefall-app.exe'"));
+        assert!(s.ends_with("Start-Process -FilePath $app -ArgumentList '--background'\n"));
         let args = install_command(&s);
         assert_eq!(args[args.len() - 2], "-EncodedCommand");
         assert_eq!(base64(b"Man"), "TWFu");
@@ -1220,7 +1449,11 @@ mod tests {
         assert_eq!(base64(b""), "");
         // UTF-16LE of "a" is 61 00.
         assert_eq!(install_command("a").last().unwrap(), "YQA=");
-        assert!(schedule_install(Path::new("D:/nope/x.msi"), Path::new("D:/nope/app.exe")).is_err());
+        let e = Expect {
+            publisher: "P".into(),
+            sha256: None,
+        };
+        assert!(schedule_install(Path::new("D:/nope/x.msi"), Path::new("D:/nope/app.exe"), &e).is_err());
     }
 
     #[test]
@@ -1249,10 +1482,13 @@ mod tests {
                 .push(format!("verify {} {who}", p.file_name().unwrap().to_string_lossy()));
             Ok(())
         };
-        let mut schedule_ok = |p: &Path| {
-            calls
-                .borrow_mut()
-                .push(format!("schedule {}", p.file_name().unwrap().to_string_lossy()));
+        let mut schedule_ok = |p: &Path, e: &Expect| {
+            calls.borrow_mut().push(format!(
+                "schedule {} {} {}",
+                p.file_name().unwrap().to_string_lossy(),
+                e.publisher,
+                e.sha256.as_deref().unwrap_or("-")
+            ));
             Ok(())
         };
 
@@ -1311,10 +1547,11 @@ mod tests {
             [
                 "verify Freefall-0.4.0-x64.msi Freefall Labs",
                 "verify 0.4.0.msi Freefall Labs",
-                "schedule 0.4.0.msi"
+                &format!("schedule 0.4.0.msi Freefall Labs {SHA}")
             ]
         );
-        assert_eq!(st.installed_publisher, "Freefall Labs");
+        assert_eq!(st.expect.publisher, "Freefall Labs");
+        assert_eq!(inst.load().unwrap().installed_sha256, SHA);
         assert!(!dl.exists());
 
         // No way back after a first update.

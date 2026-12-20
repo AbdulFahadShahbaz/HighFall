@@ -7,11 +7,12 @@
 //! anything is under way.
 //!
 //! The UI carries out each [`UpdateAct`] (a job thread for the check and
-//! the download, a Yes/No box for the questions, `install_downloaded` for
-//! the install) and feeds the outcome back. Tests drive it with fakes.
+//! the download, a Yes/No box for the questions, `prepare_install` on a
+//! job thread and `finish_install` for the install) and feeds the outcome back. Tests drive it with fakes.
 
 use super::updates::{
-    Offer, Phase, STOP_TASK_FIRST, Trigger, UpdateInfo, menu_enabled, menu_title, next, percent, should_check,
+    INSTALL_UNDER_WAY, Offer, Phase, STOP_TASK_FIRST, Trigger, UpdateInfo, menu_enabled, menu_title, next, percent,
+    should_check,
 };
 
 /// What the UI does next.
@@ -29,8 +30,10 @@ pub enum UpdateAct {
     /// Ask [`super::updates::restart_question`], then
     /// [`UpdateFlow::answer_restart`].
     AskRestart(Offer),
-    /// `install_downloaded` (gate, signature, staging, msiexec after exit);
-    /// on Ok the app quits, else [`UpdateFlow::install_failed`].
+    /// `prepare_install` on a job thread (gate, signature, staging), then
+    /// `finish_install` (the gate again, msiexec after exit); on Ok the app
+    /// quits, else [`UpdateFlow::install_failed`] (after
+    /// [`UpdateFlow::install_staged`] when the file was already kept).
     Install(Offer),
     /// Show this line.
     Tell(String),
@@ -193,12 +196,21 @@ impl UpdateFlow {
         }
     }
 
-    /// The install did not start: a task under way keeps the download
-    /// ready for later; a refused signature or a lost file starts over.
+    /// The installer being installed now sits at `msi` (staged, kept in
+    /// the Updates folder): an install put off after this starts from it.
+    pub fn install_staged(&mut self, msi: &str) {
+        if let Some(o) = self.installing.as_mut() {
+            o.path = Some(msi.to_string());
+        }
+    }
+
+    /// The install did not start: a task under way (or another install
+    /// being checked) keeps the download ready for later; a refused
+    /// signature or a lost file starts over.
     pub fn install_failed(&mut self, why: &str) -> UpdateAct {
         let offer = self.installing.take();
         self.phase = match offer {
-            Some(o) if why == STOP_TASK_FIRST => Phase::Ready(o),
+            Some(o) if why == STOP_TASK_FIRST || why == INSTALL_UNDER_WAY => Phase::Ready(o),
             _ => Phase::Idle,
         };
         UpdateAct::Tell(why.to_string())
@@ -262,7 +274,21 @@ mod tests {
             UpdateAct::Tell(STOP_TASK_FIRST.into())
         );
         assert_eq!(f.phase(), &Phase::Ready(d.clone()));
-        assert_eq!(f.answer_restart(true), UpdateAct::Install(d));
+        assert_eq!(f.clicked(), UpdateAct::AskRestart(d.clone()));
+        assert_eq!(f.answer_restart(true), UpdateAct::Install(d.clone()));
+        assert_eq!(f.clicked(), UpdateAct::None, "no second install while one is checked");
+        // Put off after staging (a task started during the signature
+        // check): the next try starts from the kept file.
+        let kept = "C:\\Updates\\kept\\0.4.0.msi";
+        f.install_staged(kept);
+        f.install_failed(STOP_TASK_FIRST);
+        let k = offer(Some(kept));
+        assert_eq!(f.phase(), &Phase::Ready(k.clone()));
+        // A rollback being checked puts it off too.
+        assert_eq!(f.answer_restart(true), UpdateAct::Install(k.clone()));
+        f.install_failed(INSTALL_UNDER_WAY);
+        assert_eq!(f.phase(), &Phase::Ready(k.clone()));
+        assert_eq!(f.answer_restart(true), UpdateAct::Install(k));
         // A refused signature starts over.
         assert!(matches!(f.install_failed("not signed"), UpdateAct::Tell(_)));
         assert_eq!(f.phase(), &Phase::Idle);
@@ -311,7 +337,7 @@ mod tests {
             ..Busy::default()
         };
         let mut ok_sig = |_: &std::path::Path, _: &str| Ok(());
-        let r = install_downloaded(&o, busy, &inst, &RunningSigner::Unsigned, &mut ok_sig, &mut |p| {
+        let r = install_downloaded(&o, busy, &inst, &RunningSigner::Unsigned, &mut ok_sig, &mut |p, _| {
             scheduled.push(p.to_path_buf());
             Ok(())
         });
@@ -323,7 +349,7 @@ mod tests {
             &inst,
             &RunningSigner::Unsigned,
             &mut bad_sig,
-            &mut |p| {
+            &mut |p, _| {
                 scheduled.push(p.to_path_buf());
                 Ok(())
             },
@@ -336,12 +362,12 @@ mod tests {
             &inst,
             &RunningSigner::Unsigned,
             &mut ok_sig,
-            &mut |p| {
+            &mut |p, _| {
                 scheduled.push(p.to_path_buf());
                 Ok(())
             },
         );
-        assert_eq!(r.unwrap().to_version, "0.4.0");
+        assert_eq!(r.unwrap().version, "0.4.0");
         assert_eq!(scheduled.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

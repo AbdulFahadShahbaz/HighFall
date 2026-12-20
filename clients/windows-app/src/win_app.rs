@@ -201,6 +201,8 @@ struct App {
     installer: system::updates::Installer,
     /// The running update check or download's Stop (Quit presses it).
     update_cancel: Option<crate::host::Cancel>,
+    /// An install or rollback is being verified and staged on a job thread.
+    install_job: bool,
     /// On-device speech models: what is here, the download's Stop, and
     /// whether their status was read.
     speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
@@ -501,6 +503,7 @@ impl App {
             notes_loading: false,
             updates: UpdateFlow::new(),
             update_cancel: None,
+            install_job: false,
             installer,
             speech: Arc::new(Mutex::new(voice::speech_models::SpeechInstall::new())),
             speech_cancel: None,
@@ -1122,34 +1125,60 @@ impl App {
                 );
             }
             UpdateAct::Install(offer) => {
-                let busy = system::updates::Busy {
-                    task: self.model.task_running(),
-                    confirm_open: self.model.confirm.is_some(),
-                    held_keys: self.voice.listening(),
-                    pending_text: self.handle.pending_text(),
+                // The gate here, then the signature checks (they fetch
+                // revocation lists) and staging on a job thread, then the
+                // gate again and the scheduled msiexec back here.
+                let busy = self.install_busy();
+                let gate = match self.install_job {
+                    true => Err(system::updates::INSTALL_UNDER_WAY),
+                    false => {
+                        system::updates::install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)
+                    }
                 };
-                let Ok(exe) = std::env::current_exe() else { return };
-                let r = system::install_downloaded(
-                    &offer,
-                    busy,
-                    &self.installer,
-                    &system::win_trust::running_signer(),
-                    &mut |msi, publisher| system::verify_msi(msi, publisher),
-                    &mut |msi| system::schedule_install(msi, &exe),
-                );
-                match r {
-                    Ok(_) => {
-                        self.notice("Freefall quits now; Windows installs the update and Freefall opens again.");
-                        self.later.push_back(Later::Do(Do::Quit));
-                    }
-                    Err(e) => {
-                        if e != system::updates::STOP_TASK_FIRST {
-                            self.installer.clean_downloads();
-                        }
-                        let act = self.updates.install_failed(&e);
-                        self.run_update(act);
-                    }
+                if let Err(e) = gate {
+                    let act = self.updates.install_failed(e);
+                    return self.run_update(act);
                 }
+                self.install_job = true;
+                let inst = self.installer.clone();
+                spawn_job(
+                    &self.jobs,
+                    self.hwnd,
+                    move || {
+                        let running = system::win_trust::running_signer();
+                        system::updates::prepare_install(&offer, busy, &inst, &running, &mut |msi, publisher| {
+                            system::verify_msi(msi, publisher)
+                        })
+                    },
+                    |r| {
+                        with_app(|a| {
+                            a.install_job = false;
+                            let r = r.and_then(|staged| {
+                                a.finish_install(&staged).inspect_err(|_| {
+                                    // Put off (a task started meanwhile):
+                                    // the next try starts from the kept file.
+                                    a.updates.install_staged(&staged.msi.display().to_string());
+                                })
+                            });
+                            match r {
+                                Ok(()) => {
+                                    a.notice(
+                                        "Freefall quits now; Windows installs the update and Freefall opens again.",
+                                    );
+                                    a.later.push_back(Later::Do(Do::Quit));
+                                    wake(a.hwnd.0 as isize, WM_APP_LATER);
+                                }
+                                Err(e) => {
+                                    if e != system::updates::STOP_TASK_FIRST {
+                                        a.installer.clean_downloads();
+                                    }
+                                    let act = a.updates.install_failed(&e);
+                                    a.run_update(act);
+                                }
+                            }
+                        });
+                    },
+                );
             }
         }
         if !self.later.is_empty() {
@@ -1294,31 +1323,69 @@ impl App {
     }
 
     /// "Go back to vX" (offered after the new build's brain failed twice).
+    /// The signature check (revocation lists over the network) runs on a
+    /// job thread, as for an update; the gate is checked before and again
+    /// right before quitting.
     fn rollback(&mut self) {
-        let busy = system::updates::Busy {
+        let busy = self.install_busy();
+        let gate = match self.install_job || *self.updates.phase() == system::updates::Phase::Installing {
+            true => Err(system::updates::INSTALL_UNDER_WAY),
+            false => system::updates::install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text),
+        };
+        if let Err(e) = gate {
+            return self.notice(e);
+        }
+        self.install_job = true;
+        let inst = self.installer.clone();
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                let running = system::win_trust::running_signer();
+                system::updates::prepare_rollback(busy, &inst, &running, &mut |msi, publisher| {
+                    system::verify_msi(msi, publisher)
+                })
+            },
+            |r| {
+                with_app(|a| {
+                    a.install_job = false;
+                    match r.and_then(|staged| a.finish_install(&staged).map(|()| staged.version)) {
+                        Ok(v) => {
+                            a.notice(&format!(
+                                "Freefall quits now; Windows installs Freefall {v} and it opens again."
+                            ));
+                            a.later.push_back(Later::Do(Do::Quit));
+                            wake(a.hwnd.0 as isize, WM_APP_LATER);
+                        }
+                        Err(e) => a.notice(&e),
+                    }
+                });
+            },
+        );
+    }
+
+    /// What an install or a rollback waits for (`updates::install_gate`).
+    fn install_busy(&self) -> system::updates::Busy {
+        system::updates::Busy {
             task: self.model.task_running(),
             confirm_open: self.model.confirm.is_some(),
             held_keys: self.voice.listening(),
             pending_text: self.handle.pending_text(),
-        };
-        let Ok(exe) = std::env::current_exe() else { return };
-        let r = system::install_rollback(
-            busy,
-            &self.installer,
-            &system::win_trust::running_signer(),
-            &mut |msi, publisher| system::verify_msi(msi, publisher),
-            &mut |msi| system::schedule_install(msi, &exe),
-        );
-        match r {
-            Ok(v) => {
-                self.notice(&format!(
-                    "Freefall quits now; Windows installs Freefall {v} and it opens again."
-                ));
-                self.later.push_back(Later::Do(Do::Quit));
-                wake(self.hwnd.0 as isize, WM_APP_LATER);
-            }
-            Err(e) => self.notice(&e),
         }
+    }
+
+    /// The quick half of an install, on the UI thread: the gate again (a
+    /// task may have started while the signature was checked), then the
+    /// msiexec that runs after this process exits. Ok: the caller quits.
+    fn finish_install(&mut self, staged: &system::updates::Staged) -> Result<(), String> {
+        if self.quitting {
+            return Err("Freefall is quitting; the update waits for the next start.".into());
+        }
+        let exe = std::env::current_exe().map_err(|_| "Freefall cannot find itself to open again after the update.")?;
+        let busy = self.install_busy();
+        system::updates::finish_install(staged, busy, &mut |msi, expect| {
+            system::schedule_install(msi, &exe, expect)
+        })
     }
 
     /// The daily check (Settings: Check for updates once a day; off by
