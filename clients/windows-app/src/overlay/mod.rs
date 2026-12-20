@@ -415,10 +415,19 @@ impl OverlayCore {
             HostEvent::Task(TaskUpdate { state, .. }) if state == "done" || state == "finished" => {
                 self.buddy.set_state(BuddyState::Done, None)
             }
-            HostEvent::Status(crate::contracts::ConnStatus::Off | crate::contracts::ConnStatus::Unreachable(_)) => {
+            HostEvent::Status(
+                st @ (crate::contracts::ConnStatus::Off | crate::contracts::ConnStatus::Unreachable(_)),
+            ) => {
                 self.confirm = None;
                 self.buddy.cancel_preview();
                 self.buddy.set_state(BuddyState::Idle, None);
+                // The session ended: its drawings go with it (the brain is
+                // not told; there is no one to tell). A dropped connection
+                // keeps them for the reconnect.
+                if matches!(st, crate::contracts::ConnStatus::Off) {
+                    self.shared.store().clear();
+                    self.moved_at.clear();
+                }
             }
             _ => {}
         }
@@ -631,6 +640,7 @@ mod win {
     pub struct Overlay {
         inner: Rc<RefCell<Inner>>,
         pending: Rc<RefCell<Vec<HostEvent>>>,
+        shared: Arc<DrawShared>,
     }
 
     impl Overlay {
@@ -651,7 +661,7 @@ mod win {
             prefs.reduce_motion |= window::reduce_motion();
             prefs.high_contrast |= window::high_contrast();
             let companion = LayeredWindow::create("Freefall companion", prefs.see_freefall)?;
-            let core = OverlayCore::new(shared, prefs, Box::new(SystemClock));
+            let core = OverlayCore::new(shared.clone(), prefs, Box::new(SystemClock));
             let pending = Rc::new(RefCell::new(vec![]));
             let inner = Rc::new(RefCell::new(Inner {
                 core,
@@ -672,7 +682,7 @@ mod win {
             let hwnd = inner.borrow().companion.hwnd();
             let dyn_rc: Rc<RefCell<dyn Ticker>> = inner.clone();
             window::start_ticker(hwnd, Rc::downgrade(&dyn_rc), FAST_MS);
-            Ok(Overlay { inner, pending })
+            Ok(Overlay { inner, pending, shared })
         }
 
         /// The session's `core::session::Overlay`, sharing these drawings;
@@ -685,12 +695,12 @@ mod win {
         }
 
         pub fn shared(&self) -> Arc<DrawShared> {
-            match self.inner.try_borrow() {
-                Ok(i) => i.core.shared().clone(),
-                Err(_) => DrawShared::new(),
-            }
+            self.shared.clone()
         }
 
+        /// Run `f` on the overlay. A call made while the overlay is busy
+        /// (from inside the sink) is dropped, except host events, which
+        /// are queued.
         fn with(&self, f: impl FnOnce(&mut Inner)) {
             if let Ok(mut i) = self.inner.try_borrow_mut() {
                 i.drain();
@@ -827,8 +837,12 @@ mod win {
 
         fn refresh_monitors(&mut self) -> Result<(), String> {
             let visible = self.core.prefs().drawings_visible;
+            let mons = window::monitors();
+            if !self.layers.is_empty() && self.layers.iter().map(|l| l.mon).eq(mons.iter().copied()) {
+                return Ok(()); // nothing changed: keep the windows
+            }
             self.layers.clear();
-            for m in window::monitors() {
+            for m in mons {
                 self.layers.push(Layer {
                     mon: m,
                     win: LayeredWindow::create("Freefall drawings", visible)?,
@@ -1351,6 +1365,12 @@ mod tests {
         assert!(f.draw_dirty && f.animating);
         c.on_event(&HostEvent::Stopped { by_user: true });
         assert_eq!(c.buddy.state, BuddyState::Idle);
+        c.on_event(&HostEvent::Status(crate::contracts::ConnStatus::Unreachable(
+            "x".into(),
+        )));
+        assert_eq!(c.drawings().len(), 1, "kept for the reconnect");
+        c.on_event(&HostEvent::Status(crate::contracts::ConnStatus::Off));
+        assert!(c.drawings().is_empty(), "the session's drawings end with it");
         let mut sink_core = c;
         OverlaySink::set_visible_to_capture(&mut sink_core, true, false);
         assert!(sink_core.prefs().see_freefall && !sink_core.prefs().drawings_visible);

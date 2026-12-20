@@ -32,9 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE,
     SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP, WindowFromPoint,
+    WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -69,8 +69,9 @@ thread_local! {
 }
 
 /// Displays were added, removed or changed resolution or scale since the
-/// last call (WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE on a
-/// window of this thread).
+/// last call (WM_DISPLAYCHANGE or WM_DPICHANGED on a window of this
+/// thread; the overlay re-reads the monitors and keeps its windows when
+/// nothing changed).
 pub fn take_display_changed() -> bool {
     DISPLAY_CHANGED.with(|d| d.replace(false))
 }
@@ -118,7 +119,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             run_ticker(hwnd);
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             DISPLAY_CHANGED.with(|d| d.set(true));
             // SAFETY: the default handling of these broadcasts.
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }

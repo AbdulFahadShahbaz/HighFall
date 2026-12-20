@@ -315,6 +315,22 @@ impl Canvas {
         }
     }
 
+    /// `sdf` evaluated at every pixel: for estimates that may overshoot.
+    pub fn sdf_exact(&mut self, bbox: [f64; 4], c: Rgba, d: impl Fn(f64, f64) -> f64) {
+        let Some((x0, y0, x1, y1)) = self.clip(bbox) else {
+            return;
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.evals += 1;
+                let cov = clamp01(0.5 - d(x as f64 + 0.5, y as f64 + 0.5));
+                if cov > 0.0 {
+                    self.blend(x, y, c, cov);
+                }
+            }
+        }
+    }
+
     /// `bbox` clipped to the canvas, in whole pixels.
     fn clip(&self, bbox: [f64; 4]) -> Option<(i64, i64, i64, i64)> {
         if !bbox.iter().all(|v| v.is_finite()) {
@@ -359,12 +375,13 @@ impl Canvas {
     }
 
     pub fn stroke_ellipse(&mut self, r: [f64; 4], width: f64, c: Rgba) {
-        self.sdf(hit_test::inflate(r, width + 1.0), c, |x, y| {
+        // The ellipse distance is an estimate (it can overshoot far from
+        // the edge), so no tile skipping.
+        self.sdf_exact(hit_test::inflate(r, width + 1.0), c, |x, y| {
             hit_test::dist_to_ellipse_edge((x, y), r) - width / 2.0
         });
     }
 
-    /// A round-capped polyline.
     /// A round-capped polyline. Each segment is rasterised over its own
     /// tiles into a coverage mask (max, so joints do not double the alpha),
     /// then the touched tiles are composited once: the cost follows the
@@ -993,6 +1010,48 @@ mod tests {
             Rgba::hex(0xFF0000).alpha(0.5),
         );
         assert_eq!(c.at(20, 20).0, c.at(10, 20).0);
+    }
+
+    /// Tile skipping changes nothing: the skipping and exact rasterisers
+    /// agree pixel for pixel on every distance field the canvas uses.
+    #[test]
+    fn tile_skipping_matches_the_exact_raster() {
+        type Field = Box<dyn Fn(f64, f64) -> f64>;
+        let rr = [13.3, 9.7, 301.0, 77.0];
+        let poly = vec![(20.0, 20.0), (300.0, 40.0), (150.0, 190.0), (60.0, 120.0)];
+        let p2 = poly.clone();
+        let fields: Vec<(&str, Field)> = vec![
+            ("circle", Box::new(|x, y| (x - 160.3).hypot(y - 99.1) - 87.0)),
+            (
+                "ring",
+                Box::new(|x, y| ((x - 160.3).hypot(y - 99.1) - 87.0).abs() - 1.5),
+            ),
+            ("round rect", Box::new(move |x, y| Canvas::round_rect_d(rr, 18.0, x, y))),
+            (
+                "round outline",
+                Box::new(move |x, y| Canvas::round_rect_d(rr, 18.0, x, y).abs() - 2.0),
+            ),
+            (
+                "polygon",
+                Box::new(move |x, y| {
+                    let mut closed = p2.clone();
+                    closed.push(p2[0]);
+                    let e = hit_test::dist_to_polyline((x, y), &closed);
+                    if point_in_polygon((x, y), &p2) { -e } else { e }
+                }),
+            ),
+        ];
+        let bb = [0.0, 0.0, 320.0, 200.0];
+        for (name, d) in fields {
+            let (mut a, mut b) = (Canvas::new(320, 200), Canvas::new(320, 200));
+            a.sdf(bb, Rgba::hex(0x3366FF), &d);
+            b.sdf_exact(bb, Rgba::hex(0x3366FF), &d);
+            assert!(a.px == b.px, "{name} differs");
+            assert!(a.evals < b.evals, "{name} skipped nothing");
+        }
+        let mut a = Canvas::new(320, 200);
+        a.stroke_ellipse([10.0, 80.0, 300.0, 30.0], 3.0, Rgba::hex(0xFF0000));
+        assert!(a.at(160, 80).0 > 0 && a.at(10, 95).0 > 0, "the thin ellipse is whole");
     }
 
     #[test]
