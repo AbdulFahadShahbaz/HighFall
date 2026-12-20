@@ -34,7 +34,7 @@ serde_json.workspace = true
 # Same pin as freefall-windows. Every feature the app's own Win32/WinRT
 # code uses is listed here, not reached through feature unification.
 [target.'cfg(windows)'.dependencies.windows]
-version = "=0.62.2"
+version = "=0.101.0"
 features = [
     "Data_Xml_Dom",
     "Foundation",
