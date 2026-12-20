@@ -530,7 +530,11 @@ pub fn chatgpt_sign_in(cancel: &crate::host::Cancel, on_url: &mut dyn FnMut(Stri
         return Err(SignIn::Missing.summary().into());
     };
     let env = process_env();
-    let before = sign_in_of(run_status(AgentCli::Codex, status_command(&cli, AgentCli::Codex, &env), STATUS_TIMEOUT));
+    let before = sign_in_of(run_status(
+        AgentCli::Codex,
+        status_command(&cli, AgentCli::Codex, &env),
+        STATUS_TIMEOUT,
+    ));
     if before.usable() {
         return Ok(());
     }
@@ -557,7 +561,11 @@ pub fn chatgpt_sign_in(cancel: &crate::host::Cancel, on_url: &mut dyn FnMut(Stri
     })
     .ok();
     both.cancel(); // ends the watcher
-    let after = sign_in_of(run_status(AgentCli::Codex, status_command(&cli, AgentCli::Codex, &env), STATUS_TIMEOUT));
+    let after = sign_in_of(run_status(
+        AgentCli::Codex,
+        status_command(&cli, AgentCli::Codex, &env),
+        STATUS_TIMEOUT,
+    ));
     match sign_in_failure(code, deadline.is_cancelled(), cancel.is_cancelled(), after) {
         None => Ok(()),
         Some(why) => Err(why),

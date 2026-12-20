@@ -102,7 +102,12 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        forward(hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()), false);
+        // The point lets the Assistive tolerance measure travel.
+        let e = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()).map(|mut e| {
+            e.at = Some((m.pt.x as f64, m.pt.y as f64));
+            e
+        });
+        forward(e, false);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }

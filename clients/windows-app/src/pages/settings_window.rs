@@ -462,7 +462,9 @@ pub fn open_settings(parent: Option<HWND>, pane: Pane, host: Rc<dyn PagesHost>) 
 /// download): shows `line` in the status line of an open Settings window
 /// and reloads the pane's values. None leaves the status as it is.
 pub fn background_done(line: Option<&str>) {
-    let Some(h) = OPEN.with(|o| w::live(o.get())) else { return };
+    let Some(h) = OPEN.with(|o| w::live(o.get())) else {
+        return;
+    };
     if let Some(l) = line {
         w::set_text(w::item(h, ID_STATUS), l);
     }

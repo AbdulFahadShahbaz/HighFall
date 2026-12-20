@@ -20,7 +20,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, PointerTolerance, UserEvent};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -52,6 +52,9 @@ pub struct ClientConfig {
     pub speed: Option<String>,
     /// `overlay_style` in session.create. None: not sent.
     pub overlay_style: Option<serde_json::Value>,
+    /// How much pointer motion takes over (Settings > Safety); Background
+    /// uses Standard whatever it says.
+    pub pointer_tolerance: PointerTolerance,
 }
 
 impl ClientConfig {
@@ -69,6 +72,7 @@ impl ClientConfig {
             app_notes: None,
             speed: None,
             overlay_style: None,
+            pointer_tolerance: PointerTolerance::Standard,
         }
     }
 }
@@ -296,6 +300,7 @@ pub struct Client<T: Transport> {
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
+        let arbiter = InputArbiter::with_tolerance(cfg.pointer_tolerance.effective(cfg.mode));
         Client {
             cfg,
             t,
@@ -309,7 +314,7 @@ impl<T: Transport> Client<T> {
             tables: VecDeque::new(),
             last_table: None,
             table_serial: 0,
-            arbiter: InputArbiter::new(),
+            arbiter,
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
@@ -341,6 +346,11 @@ impl<T: Transport> Client<T> {
     /// acknowledged as noop again.
     pub fn take_overlay(&mut self) -> Option<Box<dyn Overlay>> {
         self.overlay.take()
+    }
+
+    /// The pointer tolerance takeover detection uses in this session.
+    pub fn pointer_tolerance(&self) -> PointerTolerance {
+        self.arbiter.tolerance()
     }
 
     pub fn has_overlay(&self) -> bool {

@@ -263,6 +263,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         kind: freefall_client_core::safety::UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
+        at: None,
     };
     let hooks = freefall_client_core::runner::RunHooks {
         target: freefall_client_core::runner::FAKE_TARGET,

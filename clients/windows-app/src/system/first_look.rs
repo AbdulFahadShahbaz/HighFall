@@ -79,7 +79,12 @@ pub fn summary(d: &Done) -> String {
 
 /// The session part: start, a plain frame, the text, then events until
 /// the task is done or stopped. `stop` ends it early.
-pub fn run<T: Transport>(c: &mut Client<T>, text: &str, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Done, String> {
+pub fn run<T: Transport>(
+    c: &mut Client<T>,
+    text: &str,
+    wait: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<Done, String> {
     let t0 = Instant::now();
     c.start(START_WAIT)?;
     c.capture_once()?;

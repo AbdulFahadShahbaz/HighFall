@@ -256,15 +256,24 @@ mod tests {
         let mut t = TalkController::new();
         // A click while a task runs stops it...
         let a = t.toggle(true, 0, None);
-        assert!(matches!(a[..], [TalkAction::StopSpeech, TalkAction::Send(HostCommand::Stop)]));
+        assert!(matches!(
+            a[..],
+            [TalkAction::StopSpeech, TalkAction::Send(HostCommand::Stop)]
+        ));
         // ...and the next click, idle, records; the one after ends it.
-        assert_eq!(t.toggle(false, 10, None), vec![TalkAction::StopSpeech, TalkAction::StartMic]);
+        assert_eq!(
+            t.toggle(false, 10, None),
+            vec![TalkAction::StopSpeech, TalkAction::StartMic]
+        );
         let a = t.toggle(false, 20, Some((1.0, 2.0)));
         assert!(is_end(&a[1], Some((1.0, 2.0))));
         // A microphone that failed: the next click tries again.
         t.toggle(false, 30, None);
         t.mic_failed();
-        assert_eq!(t.toggle(false, 40, None), vec![TalkAction::StopSpeech, TalkAction::StartMic]);
+        assert_eq!(
+            t.toggle(false, 40, None),
+            vec![TalkAction::StopSpeech, TalkAction::StartMic]
+        );
         // The cap ended it: the next click and the talk chord still work.
         assert_eq!(t.on(TalkInput::Tick, false, 40 + MAX_TALK_MS).len(), 2);
         assert_eq!(t.toggle(false, MAX_TALK_MS + 50, None).len(), 2);

@@ -175,7 +175,11 @@ pub const LIVE_SHARING: &str = "Live streams your screen and your microphone to 
 /// Ok when every name in `who` was accepted before (the same consent file
 /// as the session's) or the user accepts now (`ask`, the disclosure); the
 /// error says why Live stays off. Nothing streams before this is Ok.
-pub fn check_recipients(path: Option<PathBuf>, who: &[String], mut ask: Box<dyn FnMut() -> bool>) -> Result<(), String> {
+pub fn check_recipients(
+    path: Option<PathBuf>,
+    who: &[String],
+    mut ask: Box<dyn FnMut() -> bool>,
+) -> Result<(), String> {
     let ask = Box::new(move |_question: &str| Some(if ask() { "y" } else { "n" }.to_string()));
     Gate::new(path, false, ask).check(who, &mut |_| {})
 }
@@ -233,7 +237,10 @@ mod tests {
     #[test]
     fn live_names_its_company_and_asks_when_it_is_new() {
         assert_eq!(live_provider(""), LIVE_DEFAULT);
-        assert_eq!(live_provider("  openai-realtime:gpt-realtime "), "openai-realtime:gpt-realtime");
+        assert_eq!(
+            live_provider("  openai-realtime:gpt-realtime "),
+            "openai-realtime:gpt-realtime"
+        );
         assert_eq!(live_provider("ollama:llava"), LIVE_DEFAULT, "not a Live model");
         let session = vec!["OpenAI".to_string()];
         assert_eq!(live_recipients(&session, LIVE_DEFAULT), ["OpenAI", "Google"]);
@@ -253,7 +260,12 @@ mod tests {
         check_recipients(Some(path.clone()), &session, counter(true)).unwrap();
         assert_eq!(asks.load(Ordering::SeqCst), 1);
         // Live with OpenAI Realtime adds no one: no question.
-        check_recipients(Some(path.clone()), &live_recipients(&session, "openai-realtime"), counter(true)).unwrap();
+        check_recipients(
+            Some(path.clone()),
+            &live_recipients(&session, "openai-realtime"),
+            counter(true),
+        )
+        .unwrap();
         assert_eq!(asks.load(Ordering::SeqCst), 1);
         // Gemini Live adds Google: asked; a no keeps Live off.
         let who = live_recipients(&session, LIVE_DEFAULT);

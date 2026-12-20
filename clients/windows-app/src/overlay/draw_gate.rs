@@ -73,12 +73,16 @@ impl DrawShared {
 
     /// The text and background colour names now.
     pub fn look(&self) -> (String, String) {
-        self.look.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| {
-            (
-                crate::pages::settings_panes::DEFAULT_TEXT.to_string(),
-                crate::pages::settings_panes::DEFAULT_BACKGROUND.to_string(),
-            )
-        })
+        self.look
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| {
+                (
+                    crate::pages::settings_panes::DEFAULT_TEXT.to_string(),
+                    crate::pages::settings_panes::DEFAULT_BACKGROUND.to_string(),
+                )
+            })
     }
 
     pub fn next_key(&self) -> String {
@@ -847,7 +851,11 @@ mod tests {
         let (mut g, rx, shared) = gate();
         let m = mapping();
         let r = g.line("style", "style text=yellow background=white", &m, None, Mode::DryRun);
-        assert!(r.as_ref().is_err_and(|e| e.starts_with("bad_command:") && e.contains("hard to read")), "{r:?}");
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.starts_with("bad_command:") && e.contains("hard to read")),
+            "{r:?}"
+        );
         assert!(rx.try_recv().is_err(), "nothing changes on screen");
         // One colour alone merges with the look now: white text on the
         // default indigo is fine, then a yellow background under it is not.
@@ -858,7 +866,10 @@ mod tests {
         assert_eq!(shared.look(), ("white".to_string(), "black".to_string()));
         shared.set_look("black", "white");
         assert!(g.line("style", "style text=yellow", &m, None, Mode::DryRun).is_err());
-        assert_eq!(g.line("style", "style size=large", &m, None, Mode::DryRun), Ok("overlay"));
+        assert_eq!(
+            g.line("style", "style size=large", &m, None, Mode::DryRun),
+            Ok("overlay")
+        );
     }
 
     #[test]

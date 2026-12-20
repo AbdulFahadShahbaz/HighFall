@@ -239,7 +239,10 @@ mod tests {
         assert!(!f.menu().1, "no second check while one runs");
         assert_eq!(f.clicked(), UpdateAct::None);
         let o = offer(None);
-        assert_eq!(f.checked(UpdateInfo::Available(o.clone())), UpdateAct::AskDownload(o.clone()));
+        assert_eq!(
+            f.checked(UpdateInfo::Available(o.clone())),
+            UpdateAct::AskDownload(o.clone())
+        );
         // Later: the item offers the download.
         assert_eq!(f.answer_download(false), UpdateAct::None);
         assert_eq!(f.menu().0, "Download Freefall 0.4.0…");
@@ -249,13 +252,19 @@ mod tests {
         assert!(!f.progress(25, 100));
         assert_eq!(f.menu(), ("Downloading Freefall 0.4.0… 25%".to_string(), false));
         let d = offer(Some("C:\\Updates\\download\\Freefall-0.4.0.msi"));
-        assert_eq!(f.downloaded(UpdateInfo::Downloaded(d.clone())), UpdateAct::AskRestart(d.clone()));
+        assert_eq!(
+            f.downloaded(UpdateInfo::Downloaded(d.clone())),
+            UpdateAct::AskRestart(d.clone())
+        );
         assert_eq!(f.answer_restart(false), UpdateAct::None);
         assert_eq!(f.menu().0, "Restart to Install Freefall 0.4.0…");
         assert_eq!(f.clicked(), UpdateAct::AskRestart(d.clone()));
         assert_eq!(f.answer_restart(true), UpdateAct::Install(d.clone()));
         // A task under way: the download stays ready.
-        assert_eq!(f.install_failed(STOP_TASK_FIRST), UpdateAct::Tell(STOP_TASK_FIRST.into()));
+        assert_eq!(
+            f.install_failed(STOP_TASK_FIRST),
+            UpdateAct::Tell(STOP_TASK_FIRST.into())
+        );
         assert_eq!(f.phase(), &Phase::Ready(d.clone()));
         assert_eq!(f.answer_restart(true), UpdateAct::Install(d));
         // A refused signature starts over.

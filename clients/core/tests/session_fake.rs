@@ -342,6 +342,7 @@ fn escape_twice_nacks_and_stops_every_later_command() {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
+        at: None,
     };
     assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
     assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
@@ -608,6 +609,7 @@ const CLICK: UserEvent = UserEvent {
     kind: UserEventKind::MouseDown,
     tag: 0,
     t: 1.0,
+    at: None,
 };
 
 fn esc(t: f64) -> UserEvent {
@@ -615,6 +617,7 @@ fn esc(t: f64) -> UserEvent {
         kind: UserEventKind::KeyDown { escape: true },
         tag: 0,
         t,
+        at: None,
     }
 }
 
@@ -1052,4 +1055,20 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn the_session_uses_the_chosen_pointer_tolerance_except_in_background() {
+    use freefall_client_core::safety::PointerTolerance;
+    let client = |mode: Mode| {
+        let (client_end, _brain_end) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-test/0.1");
+        cfg.mode = mode;
+        cfg.pointer_tolerance = PointerTolerance::Assistive;
+        Client::new(cfg, client_end, backends)
+    };
+    assert_eq!(client(Mode::Drive).pointer_tolerance(), PointerTolerance::Assistive);
+    assert_eq!(client(Mode::DryRun).pointer_tolerance(), PointerTolerance::Assistive);
+    assert_eq!(client(Mode::Background).pointer_tolerance(), PointerTolerance::Standard);
 }

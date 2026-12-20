@@ -574,13 +574,20 @@ mod tests {
         let mut new = old.clone();
         new.speech_model = "parakeet:v3".into();
         let mut f = SpeechInstall::new();
-        assert_eq!(needs_download(&old, &new, &f), Some("parakeet:v3"), "not known to be here");
+        assert_eq!(
+            needs_download(&old, &new, &f),
+            Some("parakeet:v3"),
+            "not known to be here"
+        );
         f.status_line("parakeet:v3 ready");
         assert_eq!(needs_download(&old, &new, &f), None, "already downloaded: used at once");
         new.speech_model.clear();
         assert_eq!(needs_download(&old, &new, &f), None, "the cloud needs nothing");
         let m = named("whisper:small").unwrap();
-        assert_eq!(option_label(m, &SpeechModelState::Missing), "Whisper Small (250 MB to download)");
+        assert_eq!(
+            option_label(m, &SpeechModelState::Missing),
+            "Whisper Small (250 MB to download)"
+        );
         assert_eq!(option_label(m, &SpeechModelState::Ready), "Whisper Small (downloaded)");
         assert_eq!(
             option_label(m, &SpeechModelState::Downloading(0.42)),

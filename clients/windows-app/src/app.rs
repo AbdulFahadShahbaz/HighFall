@@ -148,6 +148,7 @@ pub fn session_spec(
         memory,
         speed: Some(speed_tier(s).to_string()),
         overlay_style: Some(overlay_style(s)),
+        pointer_tolerance: freefall_client_core::safety::PointerTolerance::parse(&s.pointer_tolerance),
     })
 }
 
@@ -713,13 +714,19 @@ mod tests {
         s.auto_start_brain = true;
         let ours = ("ws://127.0.0.1:8765/v1/session".to_string(), Some("tok".to_string()));
         assert!(should_revive(&s, Some(&ours), 10_000, 0));
-        assert!(!should_revive(&s, Some(&ours), 10_000, 9_000), "not more than every 5 s");
+        assert!(
+            !should_revive(&s, Some(&ours), 10_000, 9_000),
+            "not more than every 5 s"
+        );
         let theirs = (ours.0.clone(), None);
         assert!(!should_revive(&s, Some(&theirs), 10_000, 0), "a brain the user started");
         assert!(!should_revive(&s, None, 10_000, 0));
         s.auto_start_brain = false;
         assert!(!should_revive(&s, Some(&ours), 10_000, 0));
-        assert!(!revive_needs_connect(Some(&ours), &ours.0, &ours.1), "alive: keep the backoff");
+        assert!(
+            !revive_needs_connect(Some(&ours), &ours.0, &ours.1),
+            "alive: keep the backoff"
+        );
         assert!(revive_needs_connect(Some(&ours), &ours.0, &Some("new".into())));
 
         // The manager starts a dead child again, with a new owner token.

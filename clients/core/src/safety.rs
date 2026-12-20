@@ -69,6 +69,58 @@ pub struct UserEvent {
     /// The tag the OS reports for the event (`EVENT_TAG` for agent input).
     pub tag: i64,
     pub t: f64,
+    /// Where the pointer was (screen pixels), when the OS says: the
+    /// Assistive tolerance needs it for motion.
+    pub at: Option<(f64, f64)>,
+}
+
+/// How much pointer motion counts as "you took control" (Settings >
+/// Safety, Mac `PointerTolerance`). Gamepad and assistive pointers drift
+/// and jitter by themselves, which Standard can read as a takeover.
+///
+/// - `Standard` (default): 3 motion events within 0.25 s, any distance.
+/// - `Sensitive`: 2 motion events within 0.25 s.
+/// - `Assistive`: 3 motion events within 0.5 s that also travel at least
+///   48 pixels in a straight line, so drift in place never stops a task
+///   while a deliberate move does.
+///
+/// Only motion changes: a click, key or scroll interrupts in every
+/// tolerance, and Esc twice always stops everything. Background keeps
+/// Standard ([`PointerTolerance::effective`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerTolerance {
+    Sensitive,
+    #[default]
+    Standard,
+    Assistive,
+}
+
+impl PointerTolerance {
+    /// `sensitive`, `standard` or `assistive`; anything else is Standard.
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "sensitive" => PointerTolerance::Sensitive,
+            "assistive" => PointerTolerance::Assistive,
+            _ => PointerTolerance::Standard,
+        }
+    }
+    pub fn move_threshold(self) -> usize {
+        if self == PointerTolerance::Sensitive { 2 } else { 3 }
+    }
+    pub fn move_window(self) -> f64 {
+        if self == PointerTolerance::Assistive { 0.5 } else { 0.25 }
+    }
+    pub fn min_travel(self) -> f64 {
+        if self == PointerTolerance::Assistive { 48.0 } else { 0.0 }
+    }
+    /// The tolerance takeover detection uses in `mode`: the chosen one in
+    /// Drive and Dry run, Standard in Background (and Guide).
+    pub fn effective(self, mode: Mode) -> Self {
+        match mode {
+            Mode::Drive | Mode::DryRun => self,
+            _ => PointerTolerance::Standard,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,18 +132,37 @@ pub enum Decision {
     KillAll,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InputArbiter {
     pub kill: KillSwitch,
-    moves: Vec<f64>,
+    tolerance: PointerTolerance,
+    moves: Vec<(f64, Option<(f64, f64)>)>,
+}
+
+impl Default for InputArbiter {
+    fn default() -> Self {
+        InputArbiter::new()
+    }
 }
 
 impl InputArbiter {
     pub fn new() -> Self {
+        InputArbiter::with_tolerance(PointerTolerance::Standard)
+    }
+    pub fn with_tolerance(tolerance: PointerTolerance) -> Self {
         InputArbiter {
             kill: KillSwitch::new(),
+            tolerance,
             moves: Vec::new(),
         }
+    }
+    /// Use the motion rule of `t` from now on.
+    pub fn apply(&mut self, t: PointerTolerance) {
+        self.tolerance = t;
+        self.moves.clear();
+    }
+    pub fn tolerance(&self) -> PointerTolerance {
+        self.tolerance
     }
     pub fn observe(&mut self, e: UserEvent, agent_busy: bool) -> Decision {
         if e.tag == EVENT_TAG {
@@ -113,9 +184,17 @@ impl InputArbiter {
         match e.kind {
             UserEventKind::KeyDown { .. } | UserEventKind::MouseDown | UserEventKind::Scroll => Decision::Interrupt,
             UserEventKind::MouseMove => {
-                self.moves.retain(|t| e.t - t <= 0.25);
-                self.moves.push(e.t);
-                if self.moves.len() >= 3 {
+                let tol = self.tolerance;
+                self.moves.retain(|(t, _)| e.t - t <= tol.move_window());
+                self.moves.push((e.t, e.at));
+                if self.moves.len() < tol.move_threshold() {
+                    return Decision::Ignore;
+                }
+                // Without locations the count alone decides.
+                let (Some((ax, ay)), Some((bx, by))) = (self.moves[0].1, e.at) else {
+                    return Decision::Interrupt;
+                };
+                if tol.min_travel() <= 0.0 || (bx - ax).hypot(by - ay) >= tol.min_travel() {
                     Decision::Interrupt
                 } else {
                     Decision::Ignore
@@ -172,7 +251,57 @@ mod tests {
             kind: UserEventKind::KeyDown { escape },
             tag: 0,
             t,
+            at: None,
         }
+    }
+
+    fn mv_at(t: f64, x: f64) -> UserEvent {
+        UserEvent {
+            kind: UserEventKind::MouseMove,
+            tag: 0,
+            t,
+            at: Some((x, 0.0)),
+        }
+    }
+
+    #[test]
+    fn the_pointer_tolerance_decides_what_motion_takes_over() {
+        assert_eq!(PointerTolerance::parse("assistive"), PointerTolerance::Assistive);
+        assert_eq!(PointerTolerance::parse("bogus"), PointerTolerance::Standard);
+        assert_eq!(
+            PointerTolerance::Assistive.effective(Mode::Background),
+            PointerTolerance::Standard
+        );
+        assert_eq!(
+            PointerTolerance::Sensitive.effective(Mode::Drive),
+            PointerTolerance::Sensitive
+        );
+
+        let mut s = InputArbiter::with_tolerance(PointerTolerance::Sensitive);
+        assert_eq!(s.observe(mv_at(1.0, 0.0), true), Decision::Ignore);
+        assert_eq!(s.observe(mv_at(1.1, 1.0), true), Decision::Interrupt, "two moves");
+
+        let mut a = InputArbiter::with_tolerance(PointerTolerance::Assistive);
+        // Drift in place: many moves, little travel.
+        for i in 0..10 {
+            assert_eq!(
+                a.observe(mv_at(2.0 + i as f64 * 0.05, (i % 3) as f64 * 5.0), true),
+                Decision::Ignore
+            );
+        }
+        // A deliberate move: 60 px inside half a second.
+        a.apply(PointerTolerance::Assistive);
+        assert_eq!(a.observe(mv_at(5.0, 0.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv_at(5.2, 30.0), true), Decision::Ignore);
+        assert_eq!(a.observe(mv_at(5.4, 60.0), true), Decision::Interrupt);
+        // A click takes over in every tolerance.
+        let click = UserEvent {
+            kind: UserEventKind::MouseDown,
+            tag: 0,
+            t: 6.0,
+            at: None,
+        };
+        assert_eq!(a.observe(click, true), Decision::Interrupt);
     }
 
     #[test]
@@ -191,6 +320,7 @@ mod tests {
             kind: UserEventKind::MouseDown,
             tag: EVENT_TAG,
             t: 0.0,
+            at: None,
         };
         assert_eq!(a.observe(ours, true), Decision::Ignore);
         assert_eq!(
@@ -198,7 +328,8 @@ mod tests {
                 UserEvent {
                     kind: UserEventKind::MouseDown,
                     tag: 0,
-                    t: 0.1
+                    t: 0.1,
+                    at: None,
                 },
                 true
             ),
@@ -209,6 +340,7 @@ mod tests {
             kind: UserEventKind::MouseMove,
             tag: 0,
             t,
+            at: None,
         };
         assert_eq!(a.observe(mv(1.0), true), Decision::Ignore);
         assert_eq!(a.observe(mv(1.1), true), Decision::Ignore);

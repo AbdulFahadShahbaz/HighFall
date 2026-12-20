@@ -88,6 +88,7 @@ pub fn client_config(spec: &SessionSpec, scope: CaptureScope) -> ClientConfig {
     cfg.extra_capabilities = capabilities(&spec.features);
     cfg.speed = spec.speed.clone();
     cfg.overlay_style = spec.overlay_style.clone();
+    cfg.pointer_tolerance = spec.pointer_tolerance;
     cfg
 }
 
@@ -114,6 +115,7 @@ pub fn same_session(a: &SessionSpec, b: &SessionSpec) -> bool {
         && a.app_notes == b.app_notes
         && a.features == b.features
         && a.speed == b.speed
+        && a.pointer_tolerance == b.pointer_tolerance
 }
 
 /// The display showing the largest part of the first visible window of
@@ -199,6 +201,7 @@ pub(crate) mod tests {
             memory: None,
             speed: None,
             overlay_style: None,
+            pointer_tolerance: Default::default(),
         }
     }
 
@@ -224,6 +227,17 @@ pub(crate) mod tests {
         assert_eq!(cfg.confirmations, Some(true));
         assert_eq!(cfg.app_notes, Some(true));
         assert_eq!(cfg.owner_token.as_deref(), Some("tok"));
+        assert_eq!(
+            cfg.pointer_tolerance,
+            freefall_client_core::safety::PointerTolerance::Standard
+        );
+        let mut assistive = s.clone();
+        assistive.pointer_tolerance = freefall_client_core::safety::PointerTolerance::Assistive;
+        assert!(!same_session(&s, &assistive), "a new tolerance reopens the session");
+        assert_eq!(
+            client_config(&assistive, CaptureScope::FullScreen { display: 1 }).pointer_tolerance,
+            freefall_client_core::safety::PointerTolerance::Assistive
+        );
         assert_eq!(
             cfg.extra_capabilities,
             ["draw", "draw.visible", "live", "voice.out", "style"]

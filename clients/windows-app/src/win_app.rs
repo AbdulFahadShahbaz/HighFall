@@ -1018,8 +1018,10 @@ impl App {
                     return self.run_update(act);
                 };
                 let mut s = self.settings();
-                s.extra
-                    .insert(system::update_flow::LAST_CHECK_KEY.into(), serde_json::json!(unix_ms() / 1000));
+                s.extra.insert(
+                    system::update_flow::LAST_CHECK_KEY.into(),
+                    serde_json::json!(unix_ms() / 1000),
+                );
                 let _ = self.store.update(s);
                 spawn_job(
                     &self.jobs,
@@ -1263,7 +1265,9 @@ impl App {
         );
         match r {
             Ok(v) => {
-                self.notice(&format!("Freefall quits now; Windows installs Freefall {v} and it opens again."));
+                self.notice(&format!(
+                    "Freefall quits now; Windows installs Freefall {v} and it opens again."
+                ));
                 self.later.push_back(Later::Do(Do::Quit));
                 wake(self.hwnd.0 as isize, WM_APP_LATER);
             }
@@ -1299,7 +1303,12 @@ impl App {
             move || {
                 let codex = store::agent_cli::account_status(store::AgentCli::Codex);
                 let ollama = store::models::ollama_models(&store::keycheck::LoopbackHttp);
-                store::first_working(&saved, codex == store::agent_cli::AgentAccount::SignedIn, &ollama, &picks)
+                store::first_working(
+                    &saved,
+                    codex == store::agent_cli::AgentAccount::SignedIn,
+                    &ollama,
+                    &picks,
+                )
             },
             |pick| {
                 with_app(|a| {
@@ -1357,7 +1366,9 @@ impl App {
                         Ok(()) => {
                             let mut n = a.settings();
                             n.provider = store::models::CHATGPT_PLAN.into();
-                            n.model = store::models::provider(store::models::CHATGPT_PLAN).default_model.into();
+                            n.model = store::models::provider(store::models::CHATGPT_PLAN)
+                                .default_model
+                                .into();
                             store::models::user_chose(&mut n);
                             match a.save(n, SettingsChange::Restart, PageEffect::None) {
                                 Ok(()) => "Freefall now plans with your ChatGPT plan.".to_string(),
@@ -1371,7 +1382,9 @@ impl App {
                 pages::background_done(Some(&line));
             },
         );
-        Ok(Some(store::agent_cli::SignIn::Unchecked.summary().to_string() + "\u{2026}"))
+        Ok(Some(
+            store::agent_cli::SignIn::Unchecked.summary().to_string() + "\u{2026}",
+        ))
     }
 
     /// The first look (onboarding's agent page): its own brain with the
@@ -1502,7 +1515,8 @@ fn recipients_for(info: &SessionInfo, url: Option<&str>) -> (Vec<String>, String
 /// The look the gate checks `style` lines against (their contrast).
 fn share_look(o: &Overlay, s: &AppSettings) {
     use crate::pages::settings_panes::style_color;
-    o.shared().set_look(&style_color(s, "text"), &style_color(s, "background"));
+    o.shared()
+        .set_look(&style_color(s, "text"), &style_color(s, "background"));
 }
 
 fn draw_gate(shared: Arc<DrawShared>, sink: SharedSink) -> DrawGate {
@@ -2081,7 +2095,10 @@ impl PagesHost for AppPages {
     }
 
     fn remove_note(&self, app: &str) -> Result<(), String> {
-        note_job(store::NotesOp::Remove { app: app.to_string() }, format!("Note for {app} removed."))
+        note_job(
+            store::NotesOp::Remove { app: app.to_string() },
+            format!("Note for {app} removed."),
+        )
     }
 
     fn recipients(&self) -> (Vec<String>, String) {

@@ -64,6 +64,9 @@ pub struct SessionSpec {
     /// session.create.overlay_style: the look the user chose (text,
     /// background, size, pointer_speed), so the planner knows it.
     pub overlay_style: Option<Value>,
+    /// How much pointer motion counts as the user taking over (Settings >
+    /// Safety > Pointer tolerance); Background keeps Standard.
+    pub pointer_tolerance: freefall_client_core::safety::PointerTolerance,
 }
 
 /// Where a confirmation answer came from.

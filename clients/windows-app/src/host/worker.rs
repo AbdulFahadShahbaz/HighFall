@@ -1197,6 +1197,7 @@ mod tests {
             memory: Some("likes tea".into()),
             speed: None,
             overlay_style: None,
+            pointer_tolerance: Default::default(),
         }
     }
 

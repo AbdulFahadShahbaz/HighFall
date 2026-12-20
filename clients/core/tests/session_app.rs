@@ -619,6 +619,7 @@ fn takeover_drops_commands_in_flight_until_the_task_pauses() {
         kind: UserEventKind::MouseDown,
         tag: 0,
         t: 1.0,
+        at: None,
     };
     c.on_user_event(click).unwrap();
     assert_eq!(brain.expect(ev::INPUT_NACK)["scope"], "user-input");
