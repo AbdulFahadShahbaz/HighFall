@@ -646,17 +646,51 @@ pub fn open_onboarding(parent: Option<HWND>, host: Rc<dyn PagesHost>, restart: b
     Ok(())
 }
 
-/// Work that finished off the UI thread (the key check): shows `line` in
-/// an open onboarding window and redraws its page (a saved key opens the
-/// next step).
+/// The fields a redraw of the same page gives back: what the user typed.
+const TYPED: [u16; 2] = [ID_KEY, ID_PRACTICE_TEXT];
+
+/// Work that finished off the UI thread and may have changed what the
+/// page shows (a key saved, a plan chosen): shows `line` in an open
+/// onboarding window and redraws its page. On the same page, what the user
+/// typed in its fields, and the focus, stay.
 pub fn background_done(line: Option<&str>) {
     let Some(h) = OPEN.with(|o| w::live(o.get())) else {
         return;
     };
     w::with_page::<Onboarding>(h, |o| {
+        let step = o.flow.step();
+        let focus = TYPED
+            .into_iter()
+            .chain([ID_PROVIDER, ID_ACCOUNT])
+            .find(|id| w::focused() == w::item(h, *id));
+        let typed: Vec<(u16, String)> = TYPED
+            .into_iter()
+            .filter(|id| !w::item(h, *id).is_invalid())
+            .map(|id| (id, w::get_text(w::item(h, id))))
+            .collect();
         o.show(h);
+        if o.flow.step() == step && OPEN.with(|x| w::live(x.get())).is_some() {
+            for (id, text) in typed {
+                let c = w::item(h, id);
+                if !c.is_invalid() {
+                    w::set_text(c, &text);
+                }
+            }
+            if let Some(id) = focus {
+                w::set_focus(w::item(h, id));
+            }
+        }
         if let Some(l) = line {
             o.status(h, l);
         }
     });
+}
+
+/// A line from work that changed nothing on the page (a download's
+/// progress, the sign-in page being ready, the signed-in apps): the status
+/// line of an open onboarding window only.
+pub fn background_status(line: &str) {
+    if let Some(h) = OPEN.with(|o| w::live(o.get())) {
+        w::set_text(w::item(h, ID_STATUS), line);
+    }
 }

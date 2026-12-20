@@ -1273,8 +1273,8 @@ impl App {
                     let line = voice::speech_models::status_text(s);
                     if line.is_some() && line != last {
                         last = line.clone();
-                        if let Ok(mut q) = jobs.lock() {
-                            q.push_back(Box::new(move || pages::background_done(line.as_deref())));
+                        if let (Ok(mut q), Some(line)) = (jobs.lock(), line) {
+                            q.push_back(Box::new(move || pages::background_status(&line)));
                         }
                         wake(target, WM_APP_JOB);
                     }
@@ -1527,7 +1527,7 @@ impl App {
                     }
                     if let Ok(mut q) = jobs.lock() {
                         q.push_back(Box::new(|| {
-                            pages::background_done(Some(store::agent_cli::SIGN_IN_URL_READY))
+                            pages::background_status(store::agent_cli::SIGN_IN_URL_READY)
                         }));
                     }
                     wake(target, WM_APP_JOB);
@@ -2279,7 +2279,7 @@ impl PagesHost for AppPages {
                     &x.jobs,
                     x.hwnd,
                     || store::agent_cli::agent_cards(&store::agent_cli::account_status),
-                    |cards| pages::background_done(Some(&cards.unwrap_or_else(|e| e))),
+                    |cards| pages::background_status(&cards.unwrap_or_else(|e| e)),
                 );
                 Ok(Some("Checking the apps you are signed in to\u{2026}".into()))
             })

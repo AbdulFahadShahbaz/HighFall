@@ -1484,6 +1484,20 @@ pub fn clean_note(text: &str) -> Result<String, String> {
     Ok(one)
 }
 
+/// Whether a reload of the pane leaves a control as it is: on a reload
+/// that background work asked for, a text or shortcut field the user is
+/// typing in (it saves when it loses the focus) and a drop-down whose list
+/// is open. A reload after the user's own change resets every control
+/// (a refused shortcut goes back to the saved one).
+pub fn reload_keeps(kind: Kind, background: bool, focused: bool, dropped: bool) -> bool {
+    background
+        && match kind {
+            Kind::Text | Kind::Shortcut => focused,
+            Kind::Fixed(_) | Kind::List(_) => dropped,
+            _ => false,
+        }
+}
+
 /// The values behind a drop-down, kept by control id: a reload replaces
 /// the list it filled before, so a pick maps to the list on screen.
 pub fn remember_values<T>(kept: &mut Vec<(u16, Vec<T>)>, id: u16, values: Vec<T>) {
@@ -1793,5 +1807,21 @@ mod tests {
         assert_eq!(value_at(&kept, 0x1107, 1), Some("openai"));
         assert_eq!(kept.len(), 2);
         assert_eq!(value_at(&kept, 0x1109, 0), None);
+    }
+
+    #[test]
+    fn a_background_reload_keeps_what_the_user_is_editing() {
+        let list = Kind::List(OptionList::Voices);
+        assert!(reload_keeps(Kind::Text, true, true, false), "typing in Model");
+        assert!(reload_keeps(Kind::Shortcut, true, true, false));
+        assert!(!reload_keeps(Kind::Text, true, false, false));
+        assert!(
+            !reload_keeps(Kind::Shortcut, false, true, false),
+            "a refused shortcut resets"
+        );
+        assert!(reload_keeps(list, true, true, true), "an open list");
+        assert!(!reload_keeps(list, true, true, false));
+        assert!(!reload_keeps(list, false, false, true));
+        assert!(!reload_keeps(Kind::Toggle, true, true, true));
     }
 }

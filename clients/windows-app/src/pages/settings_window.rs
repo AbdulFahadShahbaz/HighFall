@@ -148,9 +148,19 @@ impl Settings {
     }
 
     fn load_values(&mut self, hwnd: HWND) {
+        self.reload(hwnd, false);
+    }
+
+    /// Puts the settings in the pane's controls. `background`: background
+    /// work asked (a key check, a download); what the user is typing in or
+    /// choosing from is left alone (`settings_panes::reload_keeps`).
+    fn reload(&mut self, hwnd: HWND, background: bool) {
         let s = self.host.settings();
         for b in sp::pane_bindings(self.pane) {
             let c = w::item(hwnd, b.id);
+            if sp::reload_keeps(b.kind, background, w::has_focus(c), w::combo_dropped(c)) {
+                continue;
+            }
             let current = b.key.map(|k| sp::read(&s, k)).unwrap_or(Value::Null);
             match b.kind {
                 Kind::Toggle => w::set_check(c, current.as_bool().unwrap_or(false)),
@@ -205,6 +215,12 @@ impl Settings {
                     );
                 }
                 Kind::Button(Action::AddNote) => {
+                    // The app the user picked stays picked.
+                    let combo = w::item(hwnd, sp::extra_id(b.id, 1));
+                    if background && w::combo_dropped(combo) {
+                        continue;
+                    }
+                    let picked = w::combo_selected(combo).and_then(|i| self.note_apps.get(i).cloned());
                     self.note_apps = self
                         .host
                         .running_apps()
@@ -212,7 +228,8 @@ impl Settings {
                         .filter(|a| a.refusal.is_none())
                         .map(|a| a.exe)
                         .collect();
-                    w::combo_fill(w::item(hwnd, sp::extra_id(b.id, 1)), &self.note_apps, None);
+                    let sel = picked.and_then(|p| self.note_apps.iter().position(|a| *a == p));
+                    w::combo_fill(combo, &self.note_apps, sel);
                 }
                 Kind::Button(Action::RemoveNote) => {
                     let list = w::item(hwnd, sp::extra_id(b.id, 1));
@@ -460,7 +477,8 @@ pub fn open_settings(parent: Option<HWND>, pane: Pane, host: Rc<dyn PagesHost>) 
 
 /// Work that finished off the UI thread (a key check, the notes, a
 /// download): shows `line` in the status line of an open Settings window
-/// and reloads the pane's values. None leaves the status as it is.
+/// and reloads the pane's values, leaving the field the user is typing in
+/// and an open list alone. None leaves the status as it is.
 pub fn background_done(line: Option<&str>) {
     let Some(h) = OPEN.with(|o| w::live(o.get())) else {
         return;
@@ -468,5 +486,13 @@ pub fn background_done(line: Option<&str>) {
     if let Some(l) = line {
         w::set_text(w::item(h, ID_STATUS), l);
     }
-    w::with_page::<Settings>(h, |s| s.load_values(h));
+    w::with_page::<Settings>(h, |s| s.reload(h, true));
+}
+
+/// A line from work that changed nothing (a download's progress): the
+/// status line of an open Settings window only.
+pub fn background_status(line: &str) {
+    if let Some(h) = OPEN.with(|o| w::live(o.get())) {
+        w::set_text(w::item(h, ID_STATUS), line);
+    }
 }

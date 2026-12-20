@@ -43,12 +43,22 @@ pub use settings_window::open_settings;
 #[cfg(windows)]
 pub use win::page_message;
 
-/// Work done off the UI thread finished: the open Settings and onboarding
-/// windows show `line` and read their values again.
+/// Work done off the UI thread finished and may have changed settings or
+/// lists: the open Settings and onboarding windows show `line` and read
+/// their values again, keeping what the user is typing or choosing.
 #[cfg(windows)]
 pub fn background_done(line: Option<&str>) {
     settings_window::background_done(line);
     onboarding_window::background_done(line);
+}
+
+/// A progress or outcome line of work that changed no settings (a
+/// download's percent, the sign-in page being ready, the signed-in apps):
+/// only the status lines of the open Settings and onboarding windows.
+#[cfg(windows)]
+pub fn background_status(line: &str) {
+    settings_window::background_status(line);
+    onboarding_window::background_status(line);
 }
 
 use crate::contracts::{AppSettings, ConnStatus, HostCommand, SettingsChange};
@@ -538,6 +548,25 @@ pub(crate) mod win {
 
     pub fn combo_selected(hwnd: HWND) -> Option<usize> {
         usize::try_from(send(hwnd, CB_GETCURSEL, 0, 0)).ok()
+    }
+
+    /// A drop-down's list is open.
+    pub fn combo_dropped(hwnd: HWND) -> bool {
+        send(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0
+    }
+
+    /// `hwnd` has the keyboard focus.
+    pub fn has_focus(hwnd: HWND) -> bool {
+        !hwnd.is_invalid() && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } == hwnd
+    }
+
+    /// The control with the keyboard focus.
+    pub fn focused() -> HWND {
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() }
+    }
+
+    pub fn set_focus(hwnd: HWND) {
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd)) };
     }
 
     pub fn list_clear(hwnd: HWND) {
