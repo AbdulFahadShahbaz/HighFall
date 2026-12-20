@@ -260,6 +260,11 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
     let Some(_guard) = single_instance::acquire_single_instance(raw) else {
         return 0;
     };
+    // A panic (a window procedure aborts on one) leaves its reason in
+    // Logs/app.log, beside brain.log.
+    let logs = crate::store::paths::paths().logs;
+    system::crash_log::install(logs.clone());
+    let _ = system::crash_log::note(&logs, &format!("started {}", crate::CLIENT_NAME));
     // SAFETY: once, on this (the UI) thread, before any window: STA for
     // TaskDialog, the clipboard and WinRT toasts. win::init (MTA) runs on
     // the session worker only.
@@ -1786,6 +1791,7 @@ impl App {
             return;
         }
         self.quitting = true;
+        let _ = system::crash_log::note(&self.paths.logs, "quit");
         // Background commands stop with the app (their job objects would
         // end them at exit anyway).
         for c in [&self.update_cancel, &self.speech_cancel]

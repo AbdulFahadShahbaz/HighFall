@@ -15,7 +15,9 @@
 //! - [`elevation`]: the elevated-foreground notice (W-ELEVATION).
 //! - [`self_test`] and [`shot`]: `--self-test DIR` and `--shot NAME` (F36).
 //! - [`minimal_dumps`]: crash dumps without heap (F37).
+//! - [`crash_log`]: Logs/app.log, the app's start, quit and panics.
 
+pub mod crash_log;
 pub mod elevation;
 pub mod first_look;
 pub mod seams;
