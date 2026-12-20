@@ -42,6 +42,7 @@ pub use stt_fallback::{Recognizer, SapiRecognizer, transcribe_on_device};
 pub use talk::{TalkAction, TalkController, TalkInput};
 pub use tts::SystemTts;
 
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use crate::contracts::{Clock, HostApi, HostCommand, HostEvent, VoiceControl};
@@ -109,6 +110,9 @@ pub struct Voice {
     kept: Arc<Mutex<KeptAudio>>,
     stall: Arc<Mutex<StallWatch>>,
     fallback: Arc<Mutex<SpeechFallback>>,
+    /// Counts the stops (Esc twice, Stop, a takeover): a speech-fallback
+    /// transcript begun before one is never sent after it.
+    stops: Arc<AtomicU64>,
     device: Option<String>,
     language: String,
     busy: bool,
@@ -139,6 +143,7 @@ impl Voice {
             kept: Arc::new(Mutex::new(KeptAudio::new())),
             stall: Arc::new(Mutex::new(StallWatch::new(StallWatch::DEFAULT_MS))),
             fallback: Arc::new(Mutex::new(SpeechFallback::new())),
+            stops: Arc::new(AtomicU64::new(0)),
             device: None,
             language: String::new(),
             busy: false,
@@ -474,6 +479,12 @@ impl Voice {
                 // cap, a stall or the release must not plan from it.
                 let a = self.talk.abort();
                 let _ = self.run_talk(a);
+                // Nor may the on-device fallback: the kept recording goes,
+                // and a transcript under way is dropped when it is done.
+                self.stops.fetch_add(1, AtomicOrdering::SeqCst);
+                if let Ok(mut k) = self.kept.lock() {
+                    k.clear();
+                }
             }
             // Disconnected on purpose: Live ends. A drop (Unreachable,
             // Connecting) keeps it; the next Created starts it again.
@@ -512,6 +523,7 @@ impl Voice {
             self.events.clone(),
             self.language.clone(),
         );
+        let (stops, at) = (self.stops.clone(), self.stops.load(AtomicOrdering::SeqCst));
         let _ = std::thread::Builder::new()
             .name("freefall-stt-fallback".into())
             .spawn(move || {
@@ -524,6 +536,9 @@ impl Voice {
                     Err(_) => return,
                 };
                 match outcome {
+                    // The user stopped while it was transcribed: a stop is
+                    // never undone by what was said before it.
+                    FallbackOutcome::Send { .. } if stops.load(AtomicOrdering::SeqCst) != at => {}
                     FallbackOutcome::Send {
                         command,
                         notice,
@@ -1001,6 +1016,56 @@ mod tests {
         assert!(r.voice.start_live("", false, false).is_err());
         assert!(r.host.take().is_empty());
         assert!(!r.voice.live_on());
+    }
+
+    /// A recognizer that says when it started and waits to be let go.
+    struct GateRec {
+        started: Mutex<std::sync::mpsc::Sender<()>>,
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Recognizer for GateRec {
+        fn transcribe(&self, _pcm: &[u8], _lang: &str) -> Result<String, String> {
+            let _ = self.started.lock().unwrap().send(());
+            let _ = self.go.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+            Ok("delete everything".into())
+        }
+    }
+
+    #[test]
+    fn a_stop_is_never_undone_by_the_speech_fallback() {
+        let fallback_error = HostEvent::Error {
+            code: "audio".into(),
+            message: "no key".into(),
+            speech_fallback: true,
+        };
+        // A stop while the kept recording is transcribed: nothing is sent.
+        let mut r = rig(false, MicAccess::Allowed);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        r.voice.recognizer = Some(Arc::new(GateRec {
+            started: Mutex::new(started_tx),
+            go: Mutex::new(go_rx),
+        }));
+        r.voice.begin_talk().unwrap();
+        r.voice.end_talk(None);
+        r.host.take();
+        r.voice.on_host_event(&fallback_error);
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("transcribing");
+        r.voice.on_host_event(&HostEvent::Stopped { by_user: true });
+        go.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let sent = r.host.take();
+        assert!(!sent.iter().any(|c| c.starts_with("text")), "{sent:?}");
+        // A stop after the recording ended: the kept audio goes with it, so
+        // a late fallback error has nothing to transcribe.
+        let mut r = rig(false, MicAccess::Allowed);
+        r.voice.begin_talk().unwrap();
+        r.voice.end_talk(None);
+        assert!(r.voice.takes_error("audio", true));
+        r.voice.on_host_event(&HostEvent::TookOver);
+        assert!(!r.voice.takes_error("audio", true), "the kept recording is gone");
     }
 
     #[test]
