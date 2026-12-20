@@ -3,7 +3,8 @@
   Build the Freefall MSI for Windows x64: the client and the bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows.
+  1. cargo build --locked --release of freefall-windows (the client the
+     brain and freefall.cmd use) and freefall-app (the tray app).
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -61,12 +62,17 @@ try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-app --bin freefall-app
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-app.exe") -Destination (Join-Path $Stage "bin")
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-app.exe")
+if ($LASTEXITCODE -ne 0) { throw "the tray app needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"

@@ -1,7 +1,7 @@
 """Check the built Windows MSI and its client before anyone installs them. Stdlib only.
 
     python3 scripts/ci/check_msi.py tables <Freefall-x.y.z-x64.msi>
-    python3 scripts/ci/check_msi.py imports <freefall-windows.exe>
+    python3 scripts/ci/check_msi.py imports <freefall-windows.exe | freefall-app.exe>
 
 The v0.2.0 MSI installed no launcher (no freefall.cmd, no bin\\freefall-brain.cmd),
 no Start menu entry, and showed no setup pages: a progress bar that closed
@@ -13,7 +13,8 @@ clean Windows does not have.
 what the sources say. It fails unless the package has:
   - the launchers, the client, the brain's python.exe and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - the Start menu entries "Freefall" running the tray app
+    (bin\\freefall-app.exe) and "Freefall (terminal)" running freefall.cmd;
   - bin\\ added to PATH;
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
@@ -41,6 +42,7 @@ REQUIRED_FILES = (
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    "bin\\freefall-app.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
@@ -200,17 +202,18 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
-        entry = [
-            s
-            for s in tables["Shortcut"]
-            if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
-            and s.get("Target", "").lower() in targets
-        ]
-        if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+        for name, path in (("Freefall", "bin\\freefall-app.exe"), ("Freefall (terminal)", "freefall.cmd")):
+            key = shipped.get(path.lower())
+            targets = {f"[installfolder]{path}".lower()} | ({f"[#{key}]".lower()} if key else set())
+            entry = [
+                s
+                for s in tables["Shortcut"]
+                if s.get("Directory_") == "ProgramMenuFolder"
+                and _long(s.get("Name", "")) == name
+                and s.get("Target", "").lower() in targets
+            ]
+            if not entry:
+                out.append(f"Shortcut table: no Start menu entry {name} running {path}")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")

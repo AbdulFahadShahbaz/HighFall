@@ -3,9 +3,10 @@
   signed embeddable CPython with the brain and its pinned dependencies). WiX
   Toolset 5 and its UI extension, built by build-msi.ps1, which stages the
   files and passes the three variables below.
-  Per-machine install into Program Files; bin\ goes on PATH. A Start menu
-  entry "Freefall" runs freefall.cmd, which starts the brain and asks for
-  tasks. The installer shows the license, progress, and a last page that says
+  Per-machine install into Program Files; bin\ goes on PATH. The Start menu
+  entry "Freefall" starts the tray app (bin\freefall-app.exe, which starts
+  the brain itself); "Freefall (terminal)" runs freefall.cmd, which starts
+  the brain and asks for tasks in a console. The installer shows the license, progress, and a last page that says
   where Freefall went and how to start it. Apps and features lists it.
 
   Built on the public msi job, which also installs it, checks the Start menu
@@ -48,9 +49,18 @@
          key path under HKCU (ICE43), as in WiX's own Start menu example. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StartMenuEntry" Guid="3F6C1B7A-9D2E-4E51-A8C4-6B0F2D9E7C13">
+        <!-- The tray app. Its AppUserModelID matches the one the app sets
+             (shell/notify.rs AUMID), which Windows needs to show its toasts. -->
         <Shortcut Id="FreefallStart"
                   Name="Freefall"
-                  Description="Start the Freefall brain and give it tasks"
+                  Description="Freefall in the notification area: ask it to do things on your computer"
+                  Target="[INSTALLFOLDER]bin\freefall-app.exe"
+                  WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="Freefall.App" />
+        </Shortcut>
+        <Shortcut Id="FreefallTerminal"
+                  Name="Freefall (terminal)"
+                  Description="Start the Freefall brain and give it tasks in a console"
                   Target="[INSTALLFOLDER]freefall.cmd"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
