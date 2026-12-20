@@ -359,6 +359,11 @@ pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
 /// mode with no app picked): no text goes to the worker (it would answer
 /// "not connected") and the microphone does not open for nothing. True
 /// when a request was held, so the request line says why instead.
+///
+/// A release of the talk keys always goes through: a press that began
+/// before the session was blocked (a mode change while held) must still
+/// close the microphone and clear the talk keys' held state, and a release
+/// with nothing open does nothing.
 pub fn hold_when_blocked(dos: Vec<Do>, blocked: bool) -> (Vec<Do>, bool) {
     if !blocked {
         return (dos, false);
@@ -369,7 +374,7 @@ pub fn hold_when_blocked(dos: Vec<Do>, blocked: bool) -> (Vec<Do>, bool) {
         .filter(|d| {
             let request = matches!(d, Do::Host(HostCommand::SendText { .. }) | Do::Talk(true));
             held |= request;
-            !request && !matches!(d, Do::Talk(false))
+            !request
         })
         .collect();
     (kept, held)
@@ -883,8 +888,12 @@ mod tests {
         let (kept, held) = hold_when_blocked(on_shell(ShellAction::TalkBegin), true);
         assert!(held, "the press is said");
         assert_eq!(kept, vec![Do::StopSpeech], "and the microphone stays closed");
+        // A release always goes through: a press begun before the block
+        // still closes the microphone (and a release of nothing is a no-op).
         let (kept, held) = hold_when_blocked(on_shell(ShellAction::TalkEnd), true);
-        assert!(!held && kept.is_empty());
+        assert!(!held);
+        assert_eq!(kept, on_shell(ShellAction::TalkEnd));
+        assert!(kept.contains(&Do::Talk(false)));
         let (kept, held) = hold_when_blocked(on_shell(ShellAction::StopTask), true);
         assert!(!held && kept.len() == 3, "Stop still works");
     }
