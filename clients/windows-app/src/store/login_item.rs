@@ -135,7 +135,7 @@ pub fn format_os_version(
 
 // TODO(P0): enable `Win32_System_Registry` in windows-app/Cargo.toml, then
 // replace `all(windows, any())` with `windows` in this file.
-#[cfg(all(windows, any()))]
+#[cfg(windows)]
 mod imp {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
     use windows::Win32::System::Registry::{
@@ -270,7 +270,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(windows, any())))]
+#[cfg(not(windows))]
 mod imp {
     pub fn read_string(_sub: &str, _name: &str) -> Result<Option<String>, String> {
         Err(super::NOT_IN_THIS_BUILD.into())
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(format_os_version(None, None, None, None, None), None);
     }
 
-    #[cfg(not(all(windows, any())))]
+    #[cfg(not(windows))]
     #[test]
     fn without_registry_access_it_says_so() {
         assert_eq!(login_item_enabled(), Err(NOT_IN_THIS_BUILD.into()));

@@ -49,16 +49,16 @@ pub use vault::{MemVault, key_fingerprint};
 use crate::contracts::{AppSettings, SecretStore, SettingsChange, StoreApi};
 
 /// Whether this build keeps keys in Credential Manager.
-pub const CREDENTIAL_MANAGER: bool = cfg!(all(windows, any()));
+pub const CREDENTIAL_MANAGER: bool = cfg!(windows);
 
 /// The vault this build uses: Credential Manager on Windows (once its
 /// feature is enabled), else memory only (keys are gone at exit).
 pub fn default_vault() -> Arc<dyn SecretStore> {
-    #[cfg(all(windows, any()))]
+    #[cfg(windows)]
     {
         Arc::new(win_vault::CredVault)
     }
-    #[cfg(not(all(windows, any())))]
+    #[cfg(not(windows))]
     {
         Arc::new(MemVault::new())
     }
@@ -68,11 +68,11 @@ pub fn default_vault() -> Arc<dyn SecretStore> {
 /// (once its feature is enabled), else plain HTTP to loopback only (the key
 /// check then answers NoAnswer and the user may save anyway).
 pub fn default_http() -> Box<dyn Http> {
-    #[cfg(all(windows, any()))]
+    #[cfg(windows)]
     {
         Box::new(win_http::WinHttp)
     }
-    #[cfg(not(all(windows, any())))]
+    #[cfg(not(windows))]
     {
         Box::new(keycheck::LoopbackHttp)
     }

@@ -212,10 +212,10 @@ impl SpeechEngine for OpenAiTts {
     }
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Networking_WinHttp.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Networking_WinHttp.
 pub use win::WinHttpFetch;
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Networking_WinHttp.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Networking_WinHttp.
 mod win {
     use super::{FetchError, TIMEOUT_S, TtsFetch, TtsRequest};
     use std::ffi::c_void;

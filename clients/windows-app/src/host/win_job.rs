@@ -10,7 +10,7 @@
 //! callers go on without a job: `FREEFALL_EXIT_WITH_APP` (stdin closes when
 //! the app exits, even on a crash) still stops the brain.
 
-#[cfg(any())]
+#[cfg(windows)]
 mod real {
     use std::process::Child;
 
@@ -75,14 +75,14 @@ mod real {
     }
 }
 
-#[cfg(any())]
+#[cfg(windows)]
 pub use real::Job;
 
 /// Stand-in until `Win32_System_JobObjects` is enabled (see the module doc).
-#[cfg(not(any()))]
+#[cfg(not(windows))]
 pub struct Job;
 
-#[cfg(not(any()))]
+#[cfg(not(windows))]
 impl Job {
     pub fn new() -> Result<Job, String> {
         Err("job objects are not built in (windows feature Win32_System_JobObjects)".into())

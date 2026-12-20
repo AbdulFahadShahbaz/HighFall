@@ -101,7 +101,7 @@ impl MicSource for WasapiMic {
     }
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn start_capture(
     _device: Option<String>,
     _on_chunk: OnChunk,
@@ -110,7 +110,7 @@ fn start_capture(
     Err("the microphone is not available in this build".into())
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn start_capture(
     device: Option<String>,
     on_chunk: OnChunk,
@@ -119,7 +119,7 @@ fn start_capture(
     win::start(device, on_chunk, stop)
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
 mod win {
     use super::{ChunkPump, OnChunk};
     use crate::voice::devices::win::{ComThread, Event, enumerator, init_brain_format, init_mix_format, open_device};

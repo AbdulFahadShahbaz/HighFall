@@ -61,7 +61,7 @@ pub fn verify_msi(path: &Path, publisher: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(any()))]
+#[cfg(not(windows))]
 fn signer_of(_path: &Path) -> Result<String, String> {
     Err(
         "This build of Freefall cannot check installer signatures, so the update was refused. Download it from \
@@ -70,7 +70,7 @@ fn signer_of(_path: &Path) -> Result<String, String> {
     )
 }
 
-#[cfg(any())]
+#[cfg(windows)]
 fn signer_of(path: &Path) -> Result<String, String> {
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};

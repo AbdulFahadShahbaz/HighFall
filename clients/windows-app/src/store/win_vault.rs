@@ -8,7 +8,7 @@
 //! out until P0 adds the feature and replaces `all(windows, any())` with
 //! `windows` below.
 // TODO(P0): enable Win32_Security_Credentials, then `all(windows, any())` -> `windows`.
-#![cfg(all(windows, any()))]
+#![cfg(windows)]
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
 use windows::Win32::Security::Credentials::{

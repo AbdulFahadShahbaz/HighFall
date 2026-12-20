@@ -98,22 +98,22 @@ impl SpeechEngine for SystemTts {
     }
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn list_voices() -> Vec<(String, String, String)> {
     Vec::new()
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn make_synth(_voice: Option<&str>, _rate: f64) -> Result<Box<dyn Synth>, String> {
     Err("on-device speech is not available in this build".into())
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn list_voices() -> Vec<(String, String, String)> {
     win::voices().unwrap_or_default()
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn make_synth(voice: Option<&str>, rate: f64) -> Result<Box<dyn Synth>, String> {
     Ok(Box::new(win::WinRtSynth::new(
         voice.map(String::from),
@@ -121,7 +121,7 @@ fn make_synth(voice: Option<&str>, rate: f64) -> Result<Box<dyn Synth>, String> 
     )))
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Media_SpeechSynthesis, Media_Core, Storage_Streams.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Media_SpeechSynthesis, Media_Core, Storage_Streams.
 mod win {
     use super::Synth;
     use crate::voice::devices::win::ComThread;

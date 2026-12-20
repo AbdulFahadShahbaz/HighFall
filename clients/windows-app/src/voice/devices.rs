@@ -43,17 +43,17 @@ pub fn input_devices() -> Vec<Device> {
     v
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn list_inputs() -> Vec<Device> {
     win::input_devices().unwrap_or_default()
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn list_inputs() -> Vec<Device> {
     Vec::new()
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
 pub(crate) mod win {
     //! WASAPI plumbing shared by the microphone and the player.
 

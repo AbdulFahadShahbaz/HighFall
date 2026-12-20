@@ -80,7 +80,7 @@ mod win {
     // TODO(features): enable "UI_Notifications" and "Data_Xml_Dom" in
     // windows-app/Cargo.toml, then change `cfg(any())` to `cfg(all())` here
     // and remove the fallback below it.
-    #[cfg(any())]
+    #[cfg(windows)]
     fn winrt_toast(title: &str, body: &str) -> Result<(), String> {
         use windows::Data::Xml::Dom::XmlDocument;
         use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
@@ -94,7 +94,7 @@ mod win {
         run().map_err(|e| e.to_string())
     }
 
-    #[cfg(not(any()))]
+    #[cfg(not(windows))]
     fn winrt_toast(_title: &str, _body: &str) -> Result<(), String> {
         Err("toasts are not built in (UI_Notifications)".into())
     }

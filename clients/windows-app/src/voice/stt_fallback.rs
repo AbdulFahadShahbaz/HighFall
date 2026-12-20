@@ -142,17 +142,17 @@ impl Recognizer for SapiRecognizer {
     }
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn sapi_transcribe(_pcm16k: &[u8], _language: &str) -> Result<String, String> {
     Err("speech recognition is not available in this build".into())
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn sapi_transcribe(pcm16k: &[u8], language: &str) -> Result<String, String> {
     win::transcribe(pcm16k, sapi_language(language))
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Media_Speech and Win32_Media_Audio.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_Media_Speech and Win32_Media_Audio.
 mod win {
     use crate::voice::devices::win::ComThread;
     use windows::Win32::Media::Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX};

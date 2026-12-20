@@ -11,7 +11,7 @@
 use std::path::Path;
 
 /// Whether [`restrict_to_owner`] really narrows the ACL in this build.
-pub const OWNER_ONLY: bool = cfg!(any(unix, all(windows, any())));
+pub const OWNER_ONLY: bool = cfg!(any(unix, windows));
 
 /// Make `p` readable and writable by this user only.
 pub fn restrict_to_owner(p: &Path) -> Result<(), String> {
@@ -33,7 +33,7 @@ mod imp {
 
 // TODO(P0): enable `Win32_Security_Authorization` in windows-app/Cargo.toml,
 // then replace `all(windows, any())` with `windows` in this file.
-#[cfg(all(windows, any()))]
+#[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -100,7 +100,7 @@ mod imp {
 
 /// Elsewhere (and on Windows until the feature is on) the file keeps the
 /// ACL it inherits (see the module comment).
-#[cfg(not(any(unix, all(windows, any()))))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use std::path::Path;
 

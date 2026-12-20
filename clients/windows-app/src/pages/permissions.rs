@@ -240,7 +240,7 @@ mod win {
     /// The microphone switch from the ConsentStore.
     // TODO(P0): needs the `Win32_System_Registry` feature on windows-app;
     // then drop the `cfg` attributes and the fallback below.
-    #[cfg(any())]
+    #[cfg(windows)]
     fn mic_access() -> MicAccess {
         use windows::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
@@ -271,7 +271,7 @@ mod win {
     }
 
     /// Without the registry projection the switch is not read.
-    #[cfg(not(any()))]
+    #[cfg(not(windows))]
     fn mic_access() -> MicAccess {
         let _ = CONSENT;
         MicAccess::Unknown
@@ -360,7 +360,7 @@ mod win {
     /// or this user cannot even query its process).
     // TODO(P0): needs `Win32_Security` and `Win32_System_Threading` on
     // windows-app; then drop the `cfg` attributes and the fallback below.
-    #[cfg(any())]
+    #[cfg(windows)]
     fn elevated_foreground() -> bool {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -399,7 +399,7 @@ mod win {
     }
 
     /// Without the token projection nothing is known: not elevated.
-    #[cfg(not(any()))]
+    #[cfg(not(windows))]
     fn elevated_foreground() -> bool {
         false
     }

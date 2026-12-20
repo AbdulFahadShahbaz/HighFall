@@ -214,17 +214,17 @@ impl Drop for Player {
     }
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn start_render(_shared: Arc<Shared>) -> Result<std::thread::JoinHandle<()>, String> {
     Err("audio output is not available in this build".into())
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn start_render(shared: Arc<Shared>) -> Result<std::thread::JoinHandle<()>, String> {
     win::start(shared)
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables the audio features.
 mod win {
     use super::{PcmSink, Shared};
     use crate::voice::devices::win::{ComThread, Event, enumerator, init_brain_format, open_device};

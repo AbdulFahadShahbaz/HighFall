@@ -108,7 +108,7 @@ pub mod win {
     /// The largest window drawn (pixels a side).
     const MAX_SIDE: i32 = 8192;
 
-    #[cfg(any())]
+    #[cfg(windows)]
     fn print_window(hwnd: HWND, dc: HDC) -> bool {
         use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
         use windows::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
@@ -116,7 +116,7 @@ pub mod win {
         unsafe { PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }.as_bool()
     }
 
-    #[cfg(not(any()))]
+    #[cfg(not(windows))]
     fn print_window(_hwnd: HWND, _dc: HDC) -> bool {
         false
     }

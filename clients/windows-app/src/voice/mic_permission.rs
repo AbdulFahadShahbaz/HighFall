@@ -70,17 +70,17 @@ pub fn mic_access() -> MicAccess {
     read_access()
 }
 
-#[cfg(not(any()))] // VOICE-WIN-GATE
+#[cfg(not(windows))] // VOICE-WIN-GATE
 fn read_access() -> MicAccess {
     MicAccess::Unknown
 }
 
-#[cfg(any())] // VOICE-WIN-GATE
+#[cfg(windows)] // VOICE-WIN-GATE
 fn read_access() -> MicAccess {
     win::read()
 }
 
-#[cfg(any())] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_System_Registry.
+#[cfg(windows)] // VOICE-WIN-GATE: cfg(windows) once windows-app enables Win32_System_Registry.
 mod win {
     use super::{CONSENT_KEY, MicAccess, NON_PACKAGED, decide};
     use windows::Win32::Foundation::ERROR_SUCCESS;

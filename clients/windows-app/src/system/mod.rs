@@ -34,13 +34,13 @@ pub use win_trust::verify_msi;
 /// `cfg(any())` below into `cfg(windows)` (and `cfg(not(any()))` into
 /// `cfg(not(windows))`). Until then this does nothing and says so.
 pub fn minimal_dumps() -> Result<(), String> {
-    #[cfg(any())]
+    #[cfg(windows)]
     {
         use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
         // SAFETY: a process-wide flag; no pointers.
         unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) }.map_err(|e| format!("WerSetFlags: {e}"))
     }
-    #[cfg(not(any()))]
+    #[cfg(not(windows))]
     {
         Err("minimal dumps are not built in yet (Win32_System_ErrorReporting)".into())
     }
