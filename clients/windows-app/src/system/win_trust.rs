@@ -17,6 +17,56 @@ pub fn publisher_matches(signer: &str, publisher: &str) -> bool {
     !p.is_empty() && norm(signer) == p
 }
 
+/// TRUST_E_NOSIGNATURE: the file carries no signature at all.
+pub const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
+
+/// This running Freefall's own Authenticode signature: what an update's
+/// publisher is pinned to (the Mac pins the running app's team id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningSigner {
+    /// Signed and trusted: by this signer.
+    Signed(String),
+    /// Not signed at all (a local or development build).
+    Unsigned,
+    /// Signed, but Windows does not trust the signature (or cannot check it).
+    Broken(String),
+}
+
+pub const RUNNING_BROKEN: &str =
+    "Your installed Freefall's signature does not verify, so updates are refused. Reinstall it from the releases page.";
+
+/// The signer an update must carry. A signed Freefall accepts only its own
+/// signer, and the signed manifest must name that signer too, so a feed
+/// cannot pick the publisher. An unsigned build relies on the manifest's
+/// publisher (checked by the brain against the keys shipped in it). A
+/// broken signature trusts nothing.
+pub fn expected_publisher(running: &RunningSigner, claimed: &str) -> Result<String, String> {
+    if claimed.trim().is_empty() {
+        return Err("The update does not say who signed it, so it was refused.".into());
+    }
+    match running {
+        RunningSigner::Signed(me) if publisher_matches(me, claimed) => Ok(me.clone()),
+        RunningSigner::Signed(me) => Err(format!(
+            "The update names \"{claimed}\" as its publisher, but this Freefall is signed by \"{me}\", so it was refused."
+        )),
+        RunningSigner::Unsigned => Ok(claimed.to_string()),
+        RunningSigner::Broken(_) => Err(RUNNING_BROKEN.into()),
+    }
+}
+
+/// The running exe's signature ([`RunningSigner`]). Checks revocation over
+/// the network: never on the UI thread.
+pub fn running_signer() -> RunningSigner {
+    match std::env::current_exe() {
+        Ok(exe) => match signer_of(&exe) {
+            Ok(name) => RunningSigner::Signed(name),
+            Err((Some(TRUST_E_NOSIGNATURE), _)) => RunningSigner::Unsigned,
+            Err((_, why)) => RunningSigner::Broken(why),
+        },
+        Err(e) => RunningSigner::Broken(e.to_string()),
+    }
+}
+
 /// WinVerifyTrust's answer in words for the user.
 pub fn trust_error(code: i32) -> String {
     let why = match code as u32 {
@@ -43,7 +93,7 @@ pub fn verify_msi(path: &Path, publisher: &str) -> Result<(), String> {
     if !path.is_file() {
         return Err("The installer is gone. Check for updates again.".into());
     }
-    let signer = signer_of(path)?;
+    let signer = signer_of(path).map_err(|(_, why)| why)?;
     if publisher_matches(&signer, publisher) {
         Ok(())
     } else {
@@ -53,17 +103,22 @@ pub fn verify_msi(path: &Path, publisher: &str) -> Result<(), String> {
     }
 }
 
+/// Why a signature was refused: WinVerifyTrust's code when it gave one,
+/// and the words for the user.
+type Refusal = (Option<i32>, String);
+
 #[cfg(not(windows))]
-fn signer_of(_path: &Path) -> Result<String, String> {
-    Err(
+fn signer_of(_path: &Path) -> Result<String, Refusal> {
+    Err((
+        None,
         "This build of Freefall cannot check installer signatures, so the update was refused. Download it from \
          the releases page."
             .into(),
-    )
+    ))
 }
 
 #[cfg(windows)]
-fn signer_of(path: &Path) -> Result<String, String> {
+fn signer_of(path: &Path) -> Result<String, Refusal> {
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
     use windows::Win32::Security::WinTrust::{
@@ -102,20 +157,26 @@ fn signer_of(path: &Path) -> Result<String, String> {
                 WTHelperGetProvSignerFromChain(prov, 0, false, 0)
             };
             if sgnr.is_null() || (*sgnr).csCertChain == 0 || (*sgnr).pasCertChain.is_null() {
-                Err("Windows verified the installer but did not say who signed it.".to_string())
+                Err((
+                    None,
+                    "Windows verified the installer but did not say who signed it.".to_string(),
+                ))
             } else {
                 let cert = (*(*sgnr).pasCertChain).pCert;
                 let mut buf = [0u16; 512];
                 let n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, Some(&mut buf)) as usize;
                 let name = String::from_utf16_lossy(&buf[..n.saturating_sub(1).min(buf.len())]);
                 if name.trim().is_empty() {
-                    Err("Windows verified the installer but did not say who signed it.".to_string())
+                    Err((
+                        None,
+                        "Windows verified the installer but did not say who signed it.".to_string(),
+                    ))
                 } else {
                     Ok(name)
                 }
             }
         } else {
-            Err(trust_error(code))
+            Err((Some(code), trust_error(code)))
         };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         let _ = WinVerifyTrust(HWND(-1isize as *mut _), &mut action, &mut data as *mut _ as *mut _);
@@ -135,6 +196,30 @@ mod tests {
         assert!(!publisher_matches("Freefall Labs Inc. Evil", "Freefall Labs Inc."));
         assert!(!publisher_matches("", ""));
         assert!(!publisher_matches("Anyone", "  "));
+    }
+
+    #[test]
+    fn a_signed_freefall_accepts_only_its_own_publisher() {
+        let me = RunningSigner::Signed("Freefall Labs Inc.".into());
+        assert_eq!(
+            expected_publisher(&me, " freefall labs  inc. "),
+            Ok("Freefall Labs Inc.".into())
+        );
+        // A manifest naming anyone else is refused, whatever its key.
+        let e = expected_publisher(&me, "Cheap Cert Ltd").unwrap_err();
+        assert!(e.contains("Cheap Cert Ltd") && e.contains("Freefall Labs Inc."), "{e}");
+        assert!(expected_publisher(&me, "  ").is_err());
+        // An unsigned build has only the manifest to go by.
+        assert_eq!(
+            expected_publisher(&RunningSigner::Unsigned, "Freefall Labs Inc."),
+            Ok("Freefall Labs Inc.".into())
+        );
+        assert!(expected_publisher(&RunningSigner::Unsigned, "").is_err());
+        // A tampered install trusts nothing.
+        assert_eq!(
+            expected_publisher(&RunningSigner::Broken("revoked".into()), "Freefall Labs Inc."),
+            Err(RUNNING_BROKEN.into())
+        );
     }
 
     #[test]

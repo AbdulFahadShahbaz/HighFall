@@ -207,7 +207,7 @@ impl UpdateFlow {
 
 #[cfg(test)]
 mod tests {
-    use super::super::updates::{Asset, Busy, Installer, install_downloaded};
+    use super::super::updates::{Asset, Busy, Installer, RunningSigner, install_downloaded};
     use super::*;
 
     fn offer(path: Option<&str>) -> Offer {
@@ -311,22 +311,36 @@ mod tests {
             ..Busy::default()
         };
         let mut ok_sig = |_: &std::path::Path, _: &str| Ok(());
-        let r = install_downloaded(&o, busy, &inst, &mut ok_sig, &mut |p| {
+        let r = install_downloaded(&o, busy, &inst, &RunningSigner::Unsigned, &mut ok_sig, &mut |p| {
             scheduled.push(p.to_path_buf());
             Ok(())
         });
         assert_eq!(r.unwrap_err(), STOP_TASK_FIRST);
         let mut bad_sig = |_: &std::path::Path, _: &str| Err("not signed by Freefall Project".to_string());
-        let r = install_downloaded(&o, Busy::default(), &inst, &mut bad_sig, &mut |p| {
-            scheduled.push(p.to_path_buf());
-            Ok(())
-        });
+        let r = install_downloaded(
+            &o,
+            Busy::default(),
+            &inst,
+            &RunningSigner::Unsigned,
+            &mut bad_sig,
+            &mut |p| {
+                scheduled.push(p.to_path_buf());
+                Ok(())
+            },
+        );
         assert!(r.is_err());
         assert!(scheduled.is_empty(), "nothing runs without the gate and the signature");
-        let r = install_downloaded(&o, Busy::default(), &inst, &mut ok_sig, &mut |p| {
-            scheduled.push(p.to_path_buf());
-            Ok(())
-        });
+        let r = install_downloaded(
+            &o,
+            Busy::default(),
+            &inst,
+            &RunningSigner::Unsigned,
+            &mut ok_sig,
+            &mut |p| {
+                scheduled.push(p.to_path_buf());
+                Ok(())
+            },
+        );
         assert_eq!(r.unwrap().to_version, "0.4.0");
         assert_eq!(scheduled.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);

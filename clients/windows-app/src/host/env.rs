@@ -16,6 +16,26 @@ pub fn is_inherited_key(name: &str) -> bool {
     name.to_ascii_uppercase().ends_with("_API_KEY")
 }
 
+/// A test or development switch the brain's one-shot commands honour:
+/// `FREEFALL_UPDATE_*` (`FREEFALL_UPDATE_TEST_FEED` and `_KEYS` point the
+/// updater at a local feed signed by any key) and `FREEFALL_FAKE_*` (the
+/// fake model's scripts), in any case. A release build (`dev` false) never
+/// passes them on from its own environment; a debug build keeps them for
+/// local end-to-end runs.
+pub fn is_test_override(name: &str, dev: bool) -> bool {
+    let n = name.to_ascii_uppercase();
+    !dev && (n.starts_with("FREEFALL_UPDATE_") || n.starts_with("FREEFALL_FAKE_"))
+}
+
+/// Whether this build keeps test overrides ([`is_test_override`]).
+pub const DEV_BUILD: bool = cfg!(debug_assertions);
+
+/// What a brain command (`update`, `notes`, `speech-model`) must not
+/// inherit: model keys, and test overrides in a release build.
+pub fn is_withheld(name: &str, dev: bool) -> bool {
+    is_inherited_key(name) || is_test_override(name, dev)
+}
+
 /// The brain's whole environment: `inherited` without model keys, an owner
 /// token from elsewhere or our own switches, then `keys` (empty values
 /// skipped), their names, the exit-with-app switch, unbuffered output and
@@ -107,6 +127,26 @@ mod tests {
             !env.iter()
                 .any(|(_, v)| v == "sk-from-shell" || v == "lower" || v == "someone-elses")
         );
+    }
+
+    #[test]
+    fn release_builds_withhold_test_overrides() {
+        for name in [
+            "FREEFALL_UPDATE_TEST_FEED",
+            "FREEFALL_UPDATE_TEST_KEYS",
+            "freefall_update_test_feed",
+            "FREEFALL_UPDATE_PROFILE",
+            "FREEFALL_FAKE_SCRIPT_FILE",
+            "Freefall_Fake_Answers",
+        ] {
+            assert!(is_test_override(name, false), "{name}");
+            assert!(is_withheld(name, false), "{name}");
+            assert!(!is_test_override(name, true), "a dev build keeps {name}");
+        }
+        for name in ["FREEFALL_PROFILE", "FREEFALL_DATA_DIR", "PATH", "FREEFALL_UPDATES"] {
+            assert!(!is_withheld(name, false), "{name}");
+        }
+        assert!(is_withheld("OPENAI_API_KEY", true), "keys are withheld in every build");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
-use super::env::is_inherited_key;
+use super::env::{DEV_BUILD, is_withheld};
 
 /// `CREATE_NO_WINDOW`: a console program started by the tray app opens no
 /// console window.
@@ -50,21 +50,26 @@ impl Cancel {
 pub const PYTHON_ARGS: [&str; 5] = ["-I", "-B", "-u", "-m", "freefall.cli"];
 
 /// The command for `exe` (the bundled python) running `freefall.cli args`:
-/// no console, no inherited model keys, `env` added, stdin closed.
+/// no console, no inherited model keys or (release builds) test overrides,
+/// `env` added, stdin closed.
 pub fn cli_command(exe: &Path, args: &[&str], env: &[(String, String)]) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(PYTHON_ARGS).args(args);
-    for (k, _) in std::env::vars_os() {
-        if let Some(k) = k.to_str()
-            && is_inherited_key(k)
-        {
-            cmd.env_remove(k);
-        }
-    }
+    withhold(&mut cmd, std::env::vars_os().map(|(k, _)| k), DEV_BUILD);
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     no_window(&mut cmd);
     cmd
+}
+
+/// Removes from `cmd` every name in `inherited` a brain command must not
+/// get ([`is_withheld`]): model keys, and test overrides unless `dev`.
+pub fn withhold(cmd: &mut Command, inherited: impl Iterator<Item = std::ffi::OsString>, dev: bool) {
+    for k in inherited {
+        if is_withheld(&k.to_string_lossy(), dev) {
+            cmd.env_remove(k);
+        }
+    }
 }
 
 /// No console window for `cmd` (Windows only).
@@ -263,6 +268,35 @@ mod tests {
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["-I", "-B", "-u", "-m", "freefall.cli", "notes", "--json"]);
         assert!(cmd.get_envs().any(|(k, v)| k == "A" && v.is_some()));
+    }
+
+    #[test]
+    fn release_commands_withhold_keys_and_test_overrides() {
+        let names = [
+            "PATH",
+            "OPENAI_API_KEY",
+            "FREEFALL_UPDATE_TEST_FEED",
+            "FREEFALL_UPDATE_TEST_KEYS",
+            "FREEFALL_PROFILE",
+        ];
+        let removed = |dev: bool| {
+            let mut cmd = Command::new("python.exe");
+            withhold(&mut cmd, names.iter().map(std::ffi::OsString::from), dev);
+            cmd.get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let release = removed(false);
+        for n in [
+            "OPENAI_API_KEY",
+            "FREEFALL_UPDATE_TEST_FEED",
+            "FREEFALL_UPDATE_TEST_KEYS",
+        ] {
+            assert!(release.iter().any(|r| r.eq_ignore_ascii_case(n)), "{n} in {release:?}");
+        }
+        assert!(!release.iter().any(|r| r == "PATH" || r == "FREEFALL_PROFILE"));
+        assert_eq!(removed(true), ["OPENAI_API_KEY"], "a dev build keeps its test feed");
     }
 
     #[test]

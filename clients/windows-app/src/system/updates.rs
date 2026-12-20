@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use super::win_trust::{RunningSigner, expected_publisher};
+
 /// This app's version: what `--current` says.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// The brain's platform id for this build (src/freefall/update.py PLATFORMS).
@@ -269,8 +271,9 @@ pub fn download(r: &mut dyn UpdateRunner, current: &str, dir: &Path, progress: &
 }
 
 /// The bundled python running the brain's updater: no window, this
-/// process's environment without any `*_API_KEY` plus `env` (P1's brain
-/// settings such as FREEFALL_PROFILE), killed after the timeout.
+/// process's environment without any `*_API_KEY` or (release builds)
+/// `FREEFALL_UPDATE_*` test feed (`host::env::is_withheld`), plus `env`
+/// (P1's brain settings such as FREEFALL_PROFILE), killed after the timeout.
 pub struct PythonRunner {
     pub python: PathBuf,
     pub env: Vec<(String, String)>,
@@ -280,12 +283,13 @@ impl UpdateRunner for PythonRunner {
     fn run(&mut self, args: &[String], timeout: Duration, progress: &mut dyn FnMut(u64, u64)) -> Option<String> {
         let mut cmd = Command::new(&self.python);
         cmd.args(args);
-        // The updater needs no key: inherited ones stay out.
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().ends_with("_API_KEY") {
-                cmd.env_remove(k);
-            }
-        }
+        // The updater needs no key, and a release build never lets its
+        // environment point it at another feed or key file.
+        crate::host::subproc::withhold(
+            &mut cmd,
+            std::env::vars_os().map(|(k, _)| k),
+            crate::host::env::DEV_BUILD,
+        );
         cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
@@ -633,7 +637,9 @@ pub struct Busy {
 }
 
 /// The only way to install a downloaded update, in this order: the gate
-/// (nothing under way), the signature (`verify(msi, publisher)`, normally
+/// (nothing under way), the publisher (the manifest's, pinned to this
+/// running Freefall's own signer: `win_trust::expected_publisher`), the
+/// signature (`verify(msi, publisher)`, normally
 /// `win_trust::verify_msi`), staging (the MSI kept, the way back
 /// recorded), the kept file checked again, then `schedule(kept_msi)`
 /// (normally [`schedule_install`] with this exe). Nothing is staged or
@@ -642,17 +648,19 @@ pub fn install_downloaded(
     offer: &Offer,
     busy: Busy,
     inst: &Installer,
+    running: &RunningSigner,
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
     schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Result<UpdateState, String> {
     install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
     let path = offer.path.as_deref().filter(|p| is_absolute_msi(p)).ok_or(UNREADABLE)?;
-    let publisher = offer
+    let claimed = offer
         .asset
         .publisher
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .ok_or(NO_PUBLISHER)?;
+    let publisher = &expected_publisher(running, claimed)?;
     verify(Path::new(path), publisher)?;
     let state = inst.stage(Path::new(path), &offer.current, &offer.version, publisher)?;
     let kept = PathBuf::from(&state.installed_msi);
@@ -667,13 +675,15 @@ pub fn install_downloaded(
 pub fn install_rollback(
     busy: Busy,
     inst: &Installer,
+    running: &RunningSigner,
     verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
     schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Result<String, String> {
     install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
-    let (version, msi, publisher) = inst
+    let (version, msi, recorded) = inst
         .rollback()
         .ok_or("The previous version is no longer on this computer.")?;
+    let publisher = expected_publisher(running, &recorded)?;
     verify(&msi, &publisher)?;
     schedule(&msi)?;
     Ok(version)
@@ -1116,6 +1126,7 @@ mod tests {
             Ok(())
         };
 
+        let unsigned = RunningSigner::Unsigned;
         // Busy: nothing verified, staged or scheduled.
         let dl = fresh();
         let busy = Busy {
@@ -1123,19 +1134,48 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            install_downloaded(&offer_at(&dl), busy, &inst, &mut verify_ok, &mut schedule_ok),
+            install_downloaded(&offer_at(&dl), busy, &inst, &unsigned, &mut verify_ok, &mut schedule_ok),
             Err(STOP_TASK_FIRST.to_string())
         );
         assert!(calls.borrow().is_empty() && dl.exists() && inst.load().is_none());
 
         // A refused signature: nothing staged or scheduled, the file left alone.
         let mut verify_no = |_: &Path, _: &str| Err("signed by someone else".to_string());
-        let r = install_downloaded(&offer_at(&dl), Busy::default(), &inst, &mut verify_no, &mut schedule_ok);
+        let r = install_downloaded(
+            &offer_at(&dl),
+            Busy::default(),
+            &inst,
+            &unsigned,
+            &mut verify_no,
+            &mut schedule_ok,
+        );
         assert_eq!(r, Err("signed by someone else".into()));
         assert!(calls.borrow().is_empty() && dl.exists() && inst.load().is_none());
 
+        // A signed Freefall refuses a manifest naming another publisher,
+        // before anything is verified, staged or scheduled.
+        let other = RunningSigner::Signed("Someone Else".into());
+        let r = install_downloaded(
+            &offer_at(&dl),
+            Busy::default(),
+            &inst,
+            &other,
+            &mut verify_ok,
+            &mut schedule_ok,
+        );
+        assert!(r.unwrap_err().contains("Someone Else"));
+        assert!(calls.borrow().is_empty() && dl.exists() && inst.load().is_none());
+
         // All good: verify, stage, verify the kept copy, schedule it.
-        let st = install_downloaded(&offer_at(&dl), Busy::default(), &inst, &mut verify_ok, &mut schedule_ok).unwrap();
+        let st = install_downloaded(
+            &offer_at(&dl),
+            Busy::default(),
+            &inst,
+            &unsigned,
+            &mut verify_ok,
+            &mut schedule_ok,
+        )
+        .unwrap();
         assert_eq!(
             *calls.borrow(),
             [
@@ -1148,7 +1188,7 @@ mod tests {
         assert!(!dl.exists());
 
         // No way back after a first update.
-        let r = install_rollback(Busy::default(), &inst, &mut verify_ok, &mut schedule_ok);
+        let r = install_rollback(Busy::default(), &inst, &unsigned, &mut verify_ok, &mut schedule_ok);
         assert!(r.unwrap_err().contains("no longer"));
         let _ = std::fs::remove_dir_all(&dir);
     }

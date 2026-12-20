@@ -1116,6 +1116,7 @@ impl App {
                     &offer,
                     busy,
                     &self.installer,
+                    &system::win_trust::running_signer(),
                     &mut |msi, publisher| system::verify_msi(msi, publisher),
                     &mut |msi| system::schedule_install(msi, &exe),
                 );
@@ -1287,6 +1288,7 @@ impl App {
         let r = system::install_rollback(
             busy,
             &self.installer,
+            &system::win_trust::running_signer(),
             &mut |msi, publisher| system::verify_msi(msi, publisher),
             &mut |msi| system::schedule_install(msi, &exe),
         );
