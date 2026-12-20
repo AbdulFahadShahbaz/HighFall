@@ -305,6 +305,14 @@ impl BuddyModel {
 
     pub fn say(&mut self, t: &str, now_ms: u64) {
         self.now = self.now.max(now_ms);
+        // The same words again while they still show: kept, not typed anew.
+        if self
+            .bubble
+            .as_ref()
+            .is_some_and(|b| b.said && b.text == t.trim() && !b.expired(now_ms))
+        {
+            return;
+        }
         self.bubble = Some(Bubble {
             text: t.trim().to_string(),
             said: true,

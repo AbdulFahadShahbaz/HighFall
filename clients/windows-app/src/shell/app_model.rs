@@ -12,6 +12,7 @@ use crate::contracts::{
 };
 use freefall_client_core::protocol::brain::Speaker;
 
+use super::feedback::Feedback;
 use super::notices::{self, Notice};
 use super::shortcuts;
 
@@ -186,6 +187,9 @@ pub struct AppModel {
     pub shortcut_note: Option<String>,
     /// Reconnect tries since the connection was lost (0: never lost).
     pub reconnect_attempt: u32,
+    /// What the user sees about their request right now (the companion's
+    /// pill and the box's header).
+    pub feedback: Feedback,
     last_notice: Option<(String, u64)>,
 }
 
@@ -216,6 +220,7 @@ impl Default for AppModel {
             confirm_cap_s: 3,
             shortcut_note: None,
             reconnect_attempt: 0,
+            feedback: Feedback::new(),
             last_notice: None,
         }
     }
@@ -537,6 +542,7 @@ impl AppModel {
     /// Apply one host event; returns what the UI must do besides redrawing.
     pub fn apply(&mut self, e: &HostEvent, now_ms: u64) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.feedback.on_host_event(e, self.mode == Mode::DryRun, now_ms);
         match e {
             HostEvent::Status(s) => {
                 let was_ready = self.status == ConnStatus::Ready;

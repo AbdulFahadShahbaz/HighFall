@@ -165,6 +165,21 @@ pub fn step_mark(s: StepStatus) -> &'static str {
     }
 }
 
+/// A text meter of five bars for a level 0..1 ("▮▮▯▯▯").
+pub fn meter(level: f32) -> String {
+    let lit = (level.clamp(0.0, 1.0) * 5.0).ceil() as usize;
+    (0..5).map(|i| if i < lit { '▮' } else { '▯' }).collect()
+}
+
+/// The header's line for what the request is doing, with the meter while
+/// it listens.
+pub fn feedback_line(f: &super::feedback::FeedbackView) -> String {
+    match f.level {
+        Some(l) => format!("{}  {}", f.text, meter(l)),
+        None => f.text.clone(),
+    }
+}
+
 /// The answer card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnswerView {
@@ -250,7 +265,12 @@ impl CommandView {
             .collect();
         let mode_index = MODES.iter().position(|x| *x == m.mode).unwrap_or(0);
         CommandView {
-            status: m.status_text(),
+            // What the user's request is doing wins over the plain status.
+            status: m
+                .feedback
+                .view()
+                .map(|f| feedback_line(&f))
+                .unwrap_or_else(|| m.status_text()),
             problem,
             sending: (m.status == ConnStatus::Ready).then(|| m.sending_text(recipients)),
             offer: m.offer.clone(),
@@ -1458,7 +1478,8 @@ mod tests {
     fn the_view_shows_what_the_model_holds() {
         let m = model_with_everything();
         let v = CommandView::build(&m, &["OpenAI".into()], 2000);
-        assert_eq!(v.status, "Ready");
+        // The confirmation the request waits on is what the header says.
+        assert_eq!(v.status, crate::shell::feedback::WAITING);
         assert_eq!(v.problem, None);
         assert_eq!(
             v.sending.as_deref(),
@@ -1477,6 +1498,25 @@ mod tests {
         assert_eq!(v.recent_empty.as_deref(), Some("Nothing yet. Ask for something above."));
         assert_eq!(v.mode_index, 2); // Background
         assert_eq!(v.live_detail, "Talk while it watches and acts");
+    }
+
+    #[test]
+    fn the_header_follows_the_request_with_a_meter_while_listening() {
+        use crate::shell::feedback;
+        let mut m = AppModel::new();
+        m.apply(&HostEvent::Created(SessionInfo::default()), 0);
+        assert_eq!(CommandView::build(&m, &[], 0).status, "Ready");
+        m.feedback.talk_down(&ConnStatus::Ready, None, 10);
+        m.feedback.level(0.45, 20);
+        assert_eq!(
+            CommandView::build(&m, &[], 20).status,
+            format!("{}  ▮▮▮▯▯", feedback::LISTENING)
+        );
+        m.feedback.talk_up(30);
+        assert_eq!(CommandView::build(&m, &[], 30).status, feedback::TRANSCRIBING);
+        assert_eq!(meter(0.0), "▯▯▯▯▯");
+        assert_eq!(meter(1.0), "▮▮▮▮▮");
+        assert_eq!(meter(0.01), "▮▯▯▯▯");
     }
 
     #[test]

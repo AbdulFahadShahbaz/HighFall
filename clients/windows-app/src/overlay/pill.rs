@@ -27,6 +27,8 @@ pub struct PillLayout {
     /// The ring's centre and radius.
     pub ring: (f64, f64, f64),
     pub buttons: Vec<(PillButton, [f64; 4], String)>,
+    /// The microphone meter's rect and level 0..1 (while listening).
+    pub meter: Option<([f64; 4], f32)>,
 }
 
 impl PillLayout {
@@ -53,6 +55,9 @@ impl PillLayout {
         for b in &mut g.buttons {
             b.1 = mv(b.1);
         }
+        if let Some((r, l)) = self.meter {
+            g.meter = Some((mv(r), l));
+        }
         g
     }
 
@@ -60,6 +65,21 @@ impl PillLayout {
     pub fn button_rects(&self) -> Vec<[f64; 4]> {
         self.buttons.iter().map(|(_, r, _)| *r).collect()
     }
+}
+
+/// The meter's bars: how many, each one's width and the gap (logical px).
+pub const METER_BARS: usize = 5;
+pub const BAR_W: f64 = 3.0;
+pub const BAR_GAP: f64 = 2.0;
+const METER_H: f64 = 14.0;
+
+/// How many of the meter's bars are lit for a level 0..1: one as soon as
+/// there is any sound, all five near full scale.
+pub fn lit_bars(level: f32) -> usize {
+    if level <= 0.0 {
+        return 0;
+    }
+    ((level.clamp(0.0, 1.0) * METER_BARS as f32).ceil() as usize).clamp(1, METER_BARS)
 }
 
 const H: f64 = 30.0;
@@ -95,13 +115,33 @@ pub fn label_pill(
     dot: Option<Rgba>,
     tr: &dyn TextRaster,
 ) -> Option<PillLayout> {
-    if label.is_empty() && !stop {
+    label_pill_with(label, stop, None, at, s, dot, tr)
+}
+
+/// [`label_pill`] with the microphone meter after the label when `level`
+/// is given (push to talk is listening).
+pub fn label_pill_with(
+    label: &str,
+    stop: bool,
+    level: Option<f32>,
+    at: (f64, f64),
+    s: f64,
+    dot: Option<Rgba>,
+    tr: &dyn TextRaster,
+) -> Option<PillLayout> {
+    if label.is_empty() && !stop && level.is_none() {
         return None;
     }
     let px = TEXT * s;
     let (tw, th) = tr.measure(label, px, true);
     let text_x = at.0 + 22.0 * s;
     let mut x = text_x + tw + if label.is_empty() { 0.0 } else { PAD * s };
+    let meter = level.map(|l| {
+        let w = (METER_BARS as f64 * BAR_W + (METER_BARS - 1) as f64 * BAR_GAP) * s;
+        let r = [x, at.1 + (H - METER_H) * s / 2.0, w, METER_H * s];
+        x += w + PAD * s;
+        (r, l.clamp(0.0, 1.0))
+    });
     let bs = if stop {
         buttons(tr, s, &mut x, at.1, &[(PillButton::Stop, "Stop")])
     } else {
@@ -117,6 +157,7 @@ pub fn label_pill(
         countdown: None,
         ring: (0.0, 0.0, 0.0),
         buttons: bs,
+        meter,
     })
 }
 
@@ -152,6 +193,7 @@ pub fn confirm_pill(
         countdown: Some((secs, fraction.clamp(0.0, 1.0))),
         ring: (ring_x, at.1 + H * s / 2.0, ring_r),
         buttons: bs,
+        meter: None,
     }
 }
 
@@ -174,6 +216,28 @@ mod tests {
         assert_eq!(run.hit(mid), Some(PillButton::Stop));
         assert_eq!(run.hit((run.pill[0] + 2.0, mid.1)), None, "the text is not a button");
         assert!(run.contains(mid));
+    }
+
+    #[test]
+    fn the_listening_pill_has_a_meter_after_the_label() {
+        let plain = label_pill("Listening", false, (0.0, 0.0), 1.0, None, &BlockText).unwrap();
+        assert!(plain.meter.is_none());
+        let p = label_pill_with("Listening", false, Some(0.5), (0.0, 0.0), 1.0, None, &BlockText).unwrap();
+        let (r, l) = p.meter.unwrap();
+        assert_eq!(l, 0.5);
+        assert!(r[0] > p.text_at.0, "after the text");
+        assert!(r[0] + r[2] < p.pill[0] + p.pill[2], "inside the pill");
+        assert!(r[1] > p.pill[1] && r[1] + r[3] < p.pill[1] + p.pill[3]);
+        assert!(p.pill[2] > plain.pill[2]);
+        let m = p.moved(10.0, 20.0);
+        assert_eq!(m.meter.unwrap().0[0], r[0] + 10.0);
+        // A meter alone still shows.
+        assert!(label_pill_with("", false, Some(0.0), (0.0, 0.0), 1.0, None, &BlockText).is_some());
+        assert_eq!(lit_bars(0.0), 0);
+        assert_eq!(lit_bars(0.01), 1);
+        assert_eq!(lit_bars(0.5), 3);
+        assert_eq!(lit_bars(1.0), METER_BARS);
+        assert_eq!(lit_bars(7.0), METER_BARS);
     }
 
     #[test]

@@ -717,6 +717,21 @@ pub fn paint_pill(cv: &mut Canvas, l: &PillLayout, ctx: &Ctx, hover: Option<Pill
     cv.stroke_round_rect(r, r[3] / 2.0, 1.0 * s, p.hairline);
     cv.fill_circle(r[0] + 12.0 * s, r[1] + r[3] / 2.0, 3.5 * s, l.dot.unwrap_or(p.canopy));
     cv.text(ctx.text, &l.text, l.text_at.0, l.text_at.1, l.text_px, true, p.text);
+    if let Some((m, level)) = l.meter {
+        // Bars rising left to right; the lit ones show the voice reaching
+        // the microphone. A plain redraw per level (no animation of its
+        // own), so reduced motion needs nothing else.
+        let lit = super::pill::lit_bars(level);
+        let on = l.dot.unwrap_or(p.canopy);
+        let n = super::pill::METER_BARS;
+        for i in 0..n {
+            let h = m[3] * (0.35 + 0.65 * (i as f64 + 1.0) / n as f64);
+            let x = m[0] + i as f64 * (super::pill::BAR_W + super::pill::BAR_GAP) * s;
+            let r = [x, m[1] + m[3] - h, super::pill::BAR_W * s, h];
+            let c = if i < lit { on } else { p.text.alpha(0.18) };
+            cv.fill_round_rect(r, 1.0 * s, c);
+        }
+    }
     if let Some((secs, frac)) = l.countdown {
         let (cx, cy, rr) = (l.ring.0, l.ring.1, l.ring.2);
         cv.stroke_circle(cx, cy, rr, 2.0 * s, p.hairline);

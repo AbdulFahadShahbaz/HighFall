@@ -76,6 +76,8 @@ pub type Events = Arc<dyn Fn(VoiceEvent) + Send + Sync>;
 pub const MIC_STOP_AFTER_MS: u64 = StallWatch::DEFAULT_MS + 10_000;
 pub const LIVE_MIC_STOPPED: &str = "Microphone stopped: Live is off";
 pub const TALK_MIC_STOPPED: &str = "Microphone stopped: no sound";
+/// The speech fallback heard nothing it could write down.
+pub const DIDNT_CATCH: &str = "Didn't catch that. Try again, or type it.";
 pub type SharedHost = Arc<Mutex<Box<dyn HostApi>>>;
 
 /// What [`Voice`] is built from (fakes in tests; real ones in P0 wiring:
@@ -451,8 +453,10 @@ impl Voice {
             && self.recognizer.is_some()
     }
 
-    /// Host events voice reacts to.
-    pub fn on_host_event(&mut self, e: &HostEvent) {
+    /// Host events voice reacts to. True when voice took a brain error
+    /// itself (the speech fallback now transcribes on this PC), so the
+    /// shell neither shows it nor counts it as a failure.
+    pub fn on_host_event(&mut self, e: &HostEvent) -> bool {
         match e {
             HostEvent::Created(info) => {
                 if let Ok(mut f) = self.fallback.lock() {
@@ -505,9 +509,11 @@ impl Voice {
                 speech_fallback,
             } if self.takes_error(code, *speech_fallback) => {
                 self.run_fallback(code.clone(), message.clone(), *speech_fallback);
+                return true;
             }
             _ => {}
         }
+        false
     }
 
     /// Transcribes the kept recording off the UI thread and sends the text.
@@ -544,14 +550,16 @@ impl Voice {
                         notice,
                         transcript,
                     } => {
-                        match notice {
-                            Some(n) => events(VoiceEvent::Notice(n)),
-                            None => events(VoiceEvent::Transcript(transcript)),
+                        // What was heard always shows; the first time, also
+                        // why this PC transcribed it.
+                        if let Some(n) = notice {
+                            events(VoiceEvent::Notice(n));
                         }
+                        events(VoiceEvent::Transcript(transcript));
                         send(&host, command);
                     }
                     FallbackOutcome::ShowError { message, .. } => events(VoiceEvent::Error {
-                        short: "Didn't catch that".into(),
+                        short: DIDNT_CATCH.into(),
                         full: message,
                     }),
                     FallbackOutcome::NotFallback => {}
@@ -1077,12 +1085,15 @@ mod tests {
         r.host.take();
         assert!(r.voice.takes_error("audio", true));
         assert!(!r.voice.takes_error("audio", false));
-        r.voice.on_host_event(&HostEvent::Created(Default::default()));
-        r.voice.on_host_event(&HostEvent::Error {
-            code: "audio".into(),
-            message: "no key".into(),
-            speech_fallback: true,
-        });
+        assert!(!r.voice.on_host_event(&HostEvent::Created(Default::default())));
+        assert!(
+            r.voice.on_host_event(&HostEvent::Error {
+                code: "audio".into(),
+                message: "no key".into(),
+                speech_fallback: true,
+            }),
+            "taken: the shell shows Transcribing on this PC, not the error"
+        );
         let t0 = std::time::Instant::now();
         while r.host.0.lock().unwrap().is_empty() && t0.elapsed() < std::time::Duration::from_secs(5) {
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1094,6 +1105,19 @@ mod tests {
                 .unwrap()
                 .contains(&VoiceEvent::Notice(stt_fallback::NOTICE.into()))
         );
+        // What was heard shows the first time too.
+        assert!(
+            r.events
+                .lock()
+                .unwrap()
+                .contains(&VoiceEvent::Transcript("heard 2020 fr".into()))
+        );
         assert!(!r.voice.takes_error("audio", true), "used once");
+        // Used: the same error again is the shell's to show.
+        assert!(!r.voice.on_host_event(&HostEvent::Error {
+            code: "audio".into(),
+            message: "no key".into(),
+            speech_fallback: true,
+        }));
     }
 }

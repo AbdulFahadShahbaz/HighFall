@@ -11,6 +11,7 @@
 pub mod app_model;
 pub mod clipboard;
 pub mod command_box;
+pub mod feedback;
 pub mod hotkeys;
 pub mod icons;
 pub mod notices;

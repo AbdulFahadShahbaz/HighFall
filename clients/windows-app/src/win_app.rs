@@ -783,15 +783,17 @@ impl App {
             }
             _ => {}
         }
-        // The voice package speaks `say` itself and plays voice_out.
-        self.voice.on_host_event(&e);
+        // The voice package speaks `say` itself and plays voice_out. It
+        // takes the speech fallback's error (this PC transcribes the
+        // recording): neither the companion nor the model shows that error,
+        // the request line says "Transcribing on this PC…" instead.
+        if self.voice.on_host_event(&e) {
+            self.model.feedback.transcribing_here(now_ms);
+            self.push_feedback();
+            return;
+        }
         if let Some(o) = self.overlay.as_mut() {
             o.on_host_event(&e);
-        }
-        let suppressed = matches!(&e, HostEvent::Error { code, speech_fallback, .. }
-            if self.voice.takes_error(code, *speech_fallback));
-        if suppressed {
-            return;
         }
         for fx in self.model.apply(&e, now_ms) {
             match fx {
@@ -821,6 +823,22 @@ impl App {
             }
         }
         self.voice.set_busy(self.model.task_running());
+        self.push_feedback();
+    }
+
+    /// The request line (shell::feedback) to the companion. With no
+    /// companion, a failure goes to a balloon once.
+    fn push_feedback(&mut self) {
+        let alert = self.model.feedback.take_alert();
+        let view = self.model.feedback.view();
+        match self.overlay.as_mut() {
+            Some(o) => o.set_feedback(view),
+            None => {
+                if let (Some(a), Some(t)) = (alert, self.tray.as_ref()) {
+                    t.balloon("Freefall", &a);
+                }
+            }
+        }
     }
 
     fn on_keys(&mut self) {
@@ -843,6 +861,9 @@ impl App {
     }
 
     fn on_voice(&mut self) {
+        let now_ms = now();
+        // Levels come once per 40 ms chunk: only the newest counts.
+        let mut level = None;
         for e in drain(&self.voice_q) {
             match e {
                 VoiceEvent::Listening(on) => {
@@ -851,14 +872,41 @@ impl App {
                         o.set_mic_open(on);
                     }
                 }
+                VoiceEvent::Level(l) => level = Some(l),
                 VoiceEvent::Notice(n) => self.notice(&n),
-                VoiceEvent::Error { short, .. } => self.notice(&short),
-                VoiceEvent::Stalled => self.notice("No sound from the microphone."),
-                VoiceEvent::Transcript(t) => self.model.live_line = Some(format!("You: {t}")),
-                VoiceEvent::Level(_) | VoiceEvent::Recovered | VoiceEvent::Fps(_) => {}
+                // The request line says it (a balloon with no companion).
+                VoiceEvent::Error { short, .. } => self.model.feedback.voice_error(&short, now_ms),
+                VoiceEvent::Stalled => {
+                    if self.model.feedback.stage() == Some(crate::shell::feedback::Stage::Listening) {
+                        self.model.feedback.no_audio();
+                    } else {
+                        self.notice("No sound from the microphone.");
+                    }
+                }
+                // The speech fallback's words, sent as the request.
+                VoiceEvent::Transcript(t) => self.model.feedback.transcript(&t, now_ms),
+                VoiceEvent::Recovered | VoiceEvent::Fps(_) => {}
             }
         }
+        if let Some(l) = level {
+            self.model.feedback.level(l, now_ms);
+        }
+        self.push_feedback();
         self.refresh();
+    }
+
+    /// The talk keys (or the mic button) went down: the request line says
+    /// Listening at once, or why it cannot (no brain yet). Live keeps its
+    /// own microphone, so a press there only silences.
+    fn feedback_talk_down(&mut self) {
+        if self.voice.live_on() {
+            return;
+        }
+        let problem = self.model.problem.clone();
+        self.model
+            .feedback
+            .talk_down(&self.model.status, problem.as_deref(), now());
+        self.push_feedback();
     }
 
     fn on_overlay(&mut self) {
@@ -888,10 +936,26 @@ impl App {
         for a in actions {
             if a == crate::shell::command_box::CommandAction::MicToggled {
                 // One click is a whole press: never latched (talk.rs toggle).
-                if let Err(e) = self.voice.toggle_talk(cursor()) {
-                    self.notice(&e);
+                let was_listening = self.voice.listening();
+                if was_listening {
+                    self.model.feedback.talk_up(now());
+                } else if !self.model.task_running() {
+                    self.feedback_talk_down();
                 }
+                if let Err(e) = self.voice.toggle_talk(cursor()) {
+                    self.mic_failed(&e);
+                }
+                self.push_feedback();
                 continue;
+            }
+            if let crate::shell::command_box::CommandAction::Submit(t) = &a
+                && !t.trim().is_empty()
+            {
+                let problem = self.model.problem.clone();
+                self.model
+                    .feedback
+                    .submitted(&self.model.status, problem.as_deref(), now());
+                self.push_feedback();
             }
             if a == crate::shell::command_box::CommandAction::Dismiss {
                 self.model.dismiss_answer();
@@ -992,13 +1056,16 @@ impl App {
                 }
                 Do::Talk(on) => {
                     let input = if on {
+                        self.feedback_talk_down();
                         voice::TalkInput::ChordDown
                     } else {
+                        self.model.feedback.talk_up(now());
                         voice::TalkInput::ChordUp { pointer: cursor() }
                     };
                     if let Err(e) = self.voice.on_talk(input) {
-                        self.notice(&e);
+                        self.mic_failed(&e);
                     }
+                    self.push_feedback();
                 }
                 Do::Hush => {
                     self.voice.hush();
@@ -1076,6 +1143,14 @@ impl App {
         let anchor: Option<RECT> = self.tray.as_ref().and_then(|t| t.anchor_rect());
         if let Some(b) = self.cbox.as_mut() {
             b.toggle(&self.model, anchor);
+        }
+    }
+
+    /// The microphone did not open. Voice reports why as an event too;
+    /// this covers a failure that sent none.
+    fn mic_failed(&mut self, e: &str) {
+        if self.model.feedback.stage() == Some(crate::shell::feedback::Stage::Listening) {
+            self.model.feedback.voice_error(e, now());
         }
     }
 
@@ -2633,7 +2708,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_TIMER if w.0 == TIMER_TICK => {
             with_app(|a| {
                 a.voice.tick();
-                if a.model.is_active() || a.model.confirm.is_some() {
+                // The quiet microphone, the wait for the brain, and request
+                // lines that have stayed long enough.
+                let changed = a.model.feedback.tick(now());
+                if changed {
+                    a.push_feedback();
+                }
+                if changed || a.model.feedback.active() || a.model.is_active() || a.model.confirm.is_some() {
                     a.refresh();
                 }
             });

@@ -41,6 +41,24 @@ use pill::PillButton;
 use render::Rgba;
 use track::{Change, RectOf, Tracker};
 
+use crate::shell::feedback::{FeedbackView, Stage};
+
+/// The longest request line on the pill.
+pub const MAX_FEEDBACK: usize = 60;
+
+/// The companion's look for a request's stage.
+pub fn stage_state(s: Stage) -> BuddyState {
+    match s {
+        Stage::Listening => BuddyState::Listening,
+        Stage::Connecting | Stage::Waiting => BuddyState::Waiting,
+        Stage::Transcribing | Stage::TranscribingHere | Stage::Thinking => BuddyState::Thinking,
+        Stage::Acting => BuddyState::Working,
+        Stage::Done => BuddyState::Done,
+        Stage::Failed => BuddyState::Error,
+        Stage::Note => BuddyState::Idle,
+    }
+}
+
 /// Settings keys of the overlay's own colours (beside the Mac keys).
 pub const TEXT_COLOR_KEY: &str = "overlayTextColor";
 pub const BACKGROUND_COLOR_KEY: &str = "overlayBackgroundColor";
@@ -159,6 +177,8 @@ pub enum PillView {
         text: String,
         stop: bool,
         state: BuddyState,
+        /// The microphone meter (push to talk is listening).
+        level: Option<f32>,
     },
     Confirm {
         summary: String,
@@ -187,6 +207,10 @@ pub struct OverlayCore {
     clock: Box<dyn Clock>,
     out: Vec<HostCommand>,
     mic_open: bool,
+    /// What the user's request is doing: wins over the brain's label.
+    feedback: Option<FeedbackView>,
+    /// The heard words last put in the bubble.
+    heard_shown: Option<String>,
     previews: Vec<String>,
     tracker: Tracker,
     drawn_gen: Option<u64>,
@@ -210,6 +234,8 @@ impl OverlayCore {
             clock,
             out: vec![],
             mic_open: false,
+            feedback: None,
+            heard_shown: None,
             previews: vec![],
             tracker: Tracker::new(),
             drawn_gen: None,
@@ -246,6 +272,28 @@ impl OverlayCore {
     /// The microphone opened or closed ("Listening" shows only while open).
     pub fn set_mic_open(&mut self, open: bool) {
         self.mic_open = open;
+    }
+
+    /// What the user's request is doing (shell::feedback), shown on the
+    /// pill over the brain's label, even when the companion is hidden.
+    /// The words heard go in the bubble once.
+    pub fn set_feedback(&mut self, f: Option<FeedbackView>) {
+        let heard = f.as_ref().and_then(|v| v.heard.clone());
+        match &heard {
+            Some(h) if self.heard_shown.as_ref() != Some(h) => {
+                let now = self.now();
+                self.buddy.say(&format!("Heard: “{h}”"), now);
+            }
+            _ => {}
+        }
+        if heard.is_some() || f.as_ref().is_some_and(|v| v.stage == Stage::Listening) {
+            self.heard_shown = heard;
+        }
+        self.feedback = f;
+    }
+
+    pub fn feedback(&self) -> Option<&FeedbackView> {
+        self.feedback.as_ref()
     }
 
     /// The commands to send to the host since the last call.
@@ -449,6 +497,9 @@ impl OverlayCore {
                 self.buddy.set_state(BuddyState::Idle, None);
             }
             HostEvent::TookOver => self.buddy.took_over(),
+            // A notice for the user (not connected, microphone problems,
+            // the speech fallback): said in the bubble.
+            HostEvent::Notice(t) => self.buddy.say(t, now),
             HostEvent::Error { message, .. } => self.buddy.show_error(message),
             HostEvent::Task(TaskUpdate { state, .. }) if state == "done" || state == "finished" => {
                 self.buddy.set_state(BuddyState::Done, None)
@@ -533,20 +584,36 @@ impl OverlayCore {
         };
         let draw_dirty = self.drawn_gen != Some(generation) || animating_draw;
         self.drawn_gen = Some(generation);
-        let buddy = self.buddy.tick(now, cursor);
-        let pill = match &self.confirm {
-            Some(c) => PillView::Confirm {
+        let mut buddy = self.buddy.tick(now, cursor);
+        let pill = match (&self.confirm, &self.feedback) {
+            (Some(c), _) => PillView::Confirm {
                 summary: c.summary.clone(),
                 secs: c.remaining_s(now),
                 fraction: c.fraction_left(now),
             },
-            None if !buddy.label.is_empty() || buddy.state.shows_stop() => PillView::Label {
+            (None, Some(f)) => {
+                buddy.state = stage_state(f.stage);
+                PillView::Label {
+                    text: buddy::fit(&f.text, MAX_FEEDBACK),
+                    stop: f.stage.stoppable(),
+                    state: buddy.state,
+                    level: f.level,
+                }
+            }
+            (None, None) if !buddy.label.is_empty() || buddy.state.shows_stop() => PillView::Label {
                 text: buddy.label.clone(),
                 stop: buddy.state.shows_stop(),
                 state: buddy.state,
+                level: None,
             },
-            None => PillView::None,
+            (None, None) => PillView::None,
         };
+        // The same words on the pill and in the bubble: the pill's only.
+        if let PillView::Label { text, .. } = &pill
+            && buddy.bubble.as_ref().is_some_and(|b| b.text.trim() == text.trim())
+        {
+            buddy.bubble = None;
+        }
         let animating = buddy.moving || animating_draw || self.confirm.is_some();
         CoreFrame {
             buddy,
@@ -778,6 +845,11 @@ mod win {
             self.with(|i| i.core.set_mic_open(open));
         }
 
+        /// What the user's request is doing (see [`OverlayCore::set_feedback`]).
+        pub fn set_feedback(&mut self, f: Option<crate::shell::feedback::FeedbackView>) {
+            self.with(|i| i.core.set_feedback(f));
+        }
+
         /// Esc once: drawings go (the brain hears `cleared`).
         pub fn user_clear(&mut self) {
             self.with(|i| i.core.user_clear());
@@ -929,9 +1001,20 @@ mod win {
             // the screen (flipped at the right and bottom edges).
             let local = match &f.pill {
                 PillView::None => None,
-                PillView::Label { text, stop, state } => {
-                    pill::label_pill(text, *stop, (0.0, 0.0), scale, Some(palette.state(*state)), &self.text)
-                }
+                PillView::Label {
+                    text,
+                    stop,
+                    state,
+                    level,
+                } => pill::label_pill_with(
+                    text,
+                    *stop,
+                    *level,
+                    (0.0, 0.0),
+                    scale,
+                    Some(palette.state(*state)),
+                    &self.text,
+                ),
                 PillView::Confirm {
                     summary,
                     secs,
@@ -1261,6 +1344,107 @@ mod tests {
             ),
             "{cmds:?}"
         );
+    }
+
+    fn fb(stage: Stage, text: &str, level: Option<f32>, heard: Option<&str>) -> Option<FeedbackView> {
+        Some(FeedbackView {
+            stage,
+            text: text.into(),
+            level,
+            heard: heard.map(String::from),
+        })
+    }
+
+    #[test]
+    fn the_request_line_shows_over_the_label_with_the_meter_and_the_heard_words() {
+        let (mut c, t) = core();
+        // The companion is hidden: the pill still shows (paint_companion
+        // shows whenever there is a pill).
+        c.set_prefs(OverlayPrefs {
+            show_buddy: false,
+            ..OverlayPrefs::default()
+        });
+        assert_eq!(c.tick((0.0, 0.0), &no_windows).pill, PillView::None);
+        c.set_feedback(fb(Stage::Listening, "Listening… release to send", Some(0.4), None));
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert_eq!(
+            f.pill,
+            PillView::Label {
+                text: "Listening… release to send".into(),
+                stop: false,
+                state: BuddyState::Listening,
+                level: Some(0.4),
+            }
+        );
+        assert_eq!(f.buddy.state, BuddyState::Listening);
+        // The brain's resting label does not hide it.
+        c.on_event(&HostEvent::Label {
+            label: "Listening".into(),
+            detail: None,
+        });
+        assert!(matches!(
+            c.tick((0.0, 0.0), &no_windows).pill,
+            PillView::Label { level: Some(_), .. }
+        ));
+        // Heard words go in the bubble once; Thinking has Stop.
+        c.set_feedback(fb(Stage::Thinking, "Thinking…", None, Some("open the start menu")));
+        t.store(1_900, Ordering::SeqCst); // typed on
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert!(matches!(
+            f.pill,
+            PillView::Label {
+                stop: true,
+                state: BuddyState::Thinking,
+                level: None,
+                ..
+            }
+        ));
+        assert_eq!(f.buddy.bubble.unwrap().text, "Heard: “open the start menu”");
+        c.buddy.clear_bubble();
+        c.set_feedback(fb(Stage::Acting, "Clicking Start", None, Some("open the start menu")));
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert!(f.buddy.bubble.is_none(), "not said twice");
+        assert_eq!(f.buddy.state, BuddyState::Working);
+        // A confirmation wins over the request line.
+        t.store(2_500, Ordering::SeqCst);
+        c.on_event(&prompt());
+        assert!(matches!(c.tick((0.0, 0.0), &no_windows).pill, PillView::Confirm { .. }));
+        c.confirm = None;
+        c.set_feedback(fb(Stage::Failed, "No speech heard", None, None));
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert!(matches!(
+            f.pill,
+            PillView::Label {
+                state: BuddyState::Error,
+                stop: false,
+                ..
+            }
+        ));
+        // Nothing to say: the companion's own label again.
+        c.set_feedback(None);
+        assert!(matches!(
+            c.tick((0.0, 0.0), &no_windows).pill,
+            PillView::Label { ref text, .. } if text == "Waiting for you"
+        ));
+        // A new press may hear the same words again.
+        c.set_feedback(fb(Stage::Listening, "Listening… release to send", Some(0.0), None));
+        c.set_feedback(fb(Stage::Thinking, "Thinking…", None, Some("open the start menu")));
+        t.store(3_500, Ordering::SeqCst);
+        assert!(c.tick((0.0, 0.0), &no_windows).buddy.bubble.is_some());
+    }
+
+    #[test]
+    fn notices_are_said_in_the_bubble_once_and_not_twice_beside_the_pill() {
+        let (mut c, t) = core();
+        c.on_event(&HostEvent::Notice("Microphone unavailable: no device".into()));
+        t.store(2_000, Ordering::SeqCst);
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert_eq!(f.buddy.bubble.unwrap().text, "Microphone unavailable: no device");
+        // The same words on the pill: shown there only.
+        c.set_feedback(fb(Stage::Failed, "Microphone unavailable: no device", None, None));
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert!(f.buddy.bubble.is_none());
+        assert!(matches!(f.pill, PillView::Label { .. }));
     }
 
     #[test]
