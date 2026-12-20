@@ -47,6 +47,36 @@ pub fn session_mode(s: &AppSettings) -> Mode {
     models::effective_mode(s.mode, &s.provider, s.drive_consent)
 }
 
+/// The settings a session opens with: the saved ones, with a forced mode
+/// on top while one holds (the onboarding practice's dry run, Mac
+/// `AppState.forcedMode`). A forced mode is never saved: the mode the user
+/// picked comes back as soon as the practice ends.
+pub fn session_settings(s: &AppSettings, forced: Option<Mode>) -> AppSettings {
+    let mut out = s.clone();
+    if let Some(m) = forced {
+        out.mode = m;
+    }
+    out
+}
+
+/// May a session open: after onboarding, or for the onboarding practice
+/// (a forced dry run) before it is finished.
+pub fn may_open_session(s: &AppSettings, forced: Option<Mode>) -> bool {
+    s.onboarded || forced.is_some()
+}
+
+/// The onboarding practice: its dry run is the session's mode for one task,
+/// and the saved settings are left as they are. Returns the forced mode.
+pub fn practice_mode() -> Mode {
+    Mode::DryRun
+}
+
+/// A task in the practice's session ended (done or stopped): the forced
+/// mode ends with it (Mac `demoProgress`).
+pub fn forced_mode_ends(forced: Option<Mode>, task_state: &str) -> bool {
+    forced.is_some() && matches!(task_state, "done" | "stopped")
+}
+
 /// The Skydive speed tier from the Careful-Fast slider (`speed`, 0 to 1):
 /// the fast end asks the brain for its fastest safe setup.
 pub fn speed_tier(s: &AppSettings) -> &'static str {
@@ -625,6 +655,35 @@ mod tests {
         s.provider = "Demo".into();
         s.mode = Mode::Drive;
         assert_eq!(session_mode(&s), Mode::DryRun);
+    }
+
+    #[test]
+    fn the_practice_dry_run_is_never_saved() {
+        // The user's report: onboarding's practice left settings.json in
+        // "dry-run" for good. The practice forces the session's mode only.
+        let mut s = settings();
+        s.mode = Mode::Background;
+        s.private_app = "notepad.exe".into();
+        s.onboarded = false;
+        let forced = Some(practice_mode());
+        let practice = session_settings(&s, forced);
+        assert_eq!(session_mode(&practice), Mode::DryRun);
+        assert_eq!(s.mode, Mode::Background, "the saved mode is untouched");
+        assert!(
+            may_open_session(&s, forced),
+            "the practice opens a session before onboarding ends"
+        );
+        assert!(!may_open_session(&s, None));
+        s.onboarded = true;
+        assert!(may_open_session(&s, None));
+        assert_eq!(session_settings(&s, None), s);
+        // The forced mode ends with the practice's task.
+        assert!(!forced_mode_ends(forced, "active"));
+        assert!(forced_mode_ends(forced, "done"));
+        assert!(forced_mode_ends(forced, "stopped"));
+        assert!(!forced_mode_ends(None, "done"));
+        // A fresh install starts in the Mac's default mode.
+        assert_eq!(AppSettings::default().mode, Mode::Background);
     }
 
     #[test]

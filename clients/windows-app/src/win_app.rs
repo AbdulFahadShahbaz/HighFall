@@ -218,6 +218,9 @@ struct App {
     status_written: Option<store::report::Readiness>,
     /// The companion's last painting failure noted in app.log.
     overlay_error: Option<String>,
+    /// A mode the session uses instead of the saved one, never saved: the
+    /// onboarding practice's dry run (Mac `forcedMode`).
+    forced_mode: Option<Mode>,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -526,6 +529,7 @@ impl App {
             first_look_running: false,
             status_written: None,
             overlay_error: None,
+            forced_mode: None,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -557,7 +561,7 @@ impl App {
     /// Start (or restart) the brain, then open the session.
     fn start_brain(&mut self) {
         let s = self.settings();
-        if !s.onboarded {
+        if !app::may_open_session(&s, self.forced_mode) {
             return;
         }
         if s.auto_start_brain
@@ -628,8 +632,8 @@ impl App {
 
     /// Open (or reopen) the session with the current settings.
     fn connect(&mut self) {
-        let s = self.settings();
-        if !s.onboarded {
+        let s = app::session_settings(&self.settings(), self.forced_mode);
+        if !app::may_open_session(&s, self.forced_mode) {
             return;
         }
         let Some((url, token)) = self.conn.clone() else {
@@ -643,6 +647,25 @@ impl App {
                 self.notice("Pick the app Freefall may see (Private mode).");
                 self.later.push_back(Later::Do(Do::PickApp));
             }
+        }
+    }
+
+    /// The practice's forced mode ends: the session goes back to the saved
+    /// mode (reopened when `reopen` and onboarding is done; closed while it
+    /// is not, as nothing may run before it ends).
+    fn end_forced_mode(&mut self, reopen: bool) {
+        if self.forced_mode.take().is_none() {
+            return;
+        }
+        let s = self.settings();
+        sync_model(&mut self.model, &s);
+        if !reopen {
+            return;
+        }
+        if s.onboarded {
+            self.connect();
+        } else {
+            self.handle.send(HostCommand::Disconnect);
         }
     }
 
@@ -661,6 +684,8 @@ impl App {
         };
         self.apply_local(&old, &new, effect);
         if !old.onboarded && new.onboarded {
+            // Onboarding is over: the practice's dry run with it.
+            self.end_forced_mode(false);
             self.start_brain();
             return Ok(());
         }
@@ -675,7 +700,7 @@ impl App {
     /// The local effects of a settings change (overlay, voice, shortcuts,
     /// memory, own windows).
     fn apply_local(&mut self, old: &AppSettings, new: &AppSettings, effect: PageEffect) {
-        sync_model(&mut self.model, new);
+        sync_model(&mut self.model, &app::session_settings(new, self.forced_mode));
         if let Some(o) = self.overlay.as_mut() {
             o.set_style(&OverlayPrefs::from_settings(new));
             share_look(o, new);
@@ -774,13 +799,17 @@ impl App {
         match &e {
             HostEvent::Created(info) => {
                 self.session = Some(info.clone());
-                self.book.begin_session(app::session_mode(&s).as_str(), unix_ms());
+                let mode = app::session_mode(&app::session_settings(&s, self.forced_mode));
+                self.book.begin_session(mode.as_str(), unix_ms());
                 let (recipients, _) = recipients_for(info, self.conn.as_ref().map(|c| c.0.as_str()));
                 if let Some(b) = self.cbox.as_mut() {
                     b.set_recipients(recipients);
                 }
             }
             HostEvent::Task(u) => {
+                if app::forced_mode_ends(self.forced_mode, &u.state) {
+                    self.end_forced_mode(true);
+                }
                 self.book.on_task(u, unix_ms());
                 let first_run = !s.onboarded;
                 if store::memory::remembers(u, s.companion.memory_enabled, first_run) {
@@ -2590,12 +2619,14 @@ impl PagesHost for AppPages {
     fn practice(&self, text: &str) -> Result<(), String> {
         let text = text.to_string();
         with_app(|a| {
-            let s = a.settings();
-            if s.mode != Mode::DryRun {
-                let mut n = s.clone();
-                n.mode = Mode::DryRun;
-                a.save(n, SettingsChange::Reconnect, PageEffect::None)?;
-            } else if a.session.is_none() {
+            // A dry run for this practice only: the saved mode stays the
+            // user's (the practice used to save "dry-run" for good).
+            let mode = app::practice_mode();
+            let reopen = a.session.is_none() || a.forced_mode != Some(mode);
+            a.forced_mode = Some(mode);
+            let shown = app::session_settings(&a.settings(), a.forced_mode);
+            sync_model(&mut a.model, &shown);
+            if reopen {
                 a.connect();
             }
             a.handle.send(HostCommand::SendText {
