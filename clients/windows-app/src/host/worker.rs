@@ -95,6 +95,9 @@ struct Live<T: freefall_client_core::transport::Transport> {
     last_state: Option<freefall_client_core::protocol::ClientState>,
     task_active: bool,
     live_fps: Option<f64>,
+    /// Live is on (live.state on): its audio still flows after a stop, as
+    /// on the Mac; push-to-talk audio does not.
+    live_on: bool,
     just_acked: bool,
     shown: Option<Shown>,
     /// The stop the UI already heard of (so Esc twice is said once).
@@ -383,21 +386,34 @@ impl<F: SessionFactory> Worker<F> {
             HostCommand::TaskAction { kind, task_id } => {
                 self.with_client(|c| c.task_action(kind, &task_id));
             }
+            HostCommand::AudioBegin => {
+                // The user pressed talk: a new request (Mac `startListening`
+                // -> `resumeInput`). Only this resumes; AudioEnd never does.
+                if let Some(l) = self.live.as_mut() {
+                    resume_after_stop(l);
+                }
+            }
             HostCommand::AudioChunk(pcm) => {
-                if self.live.is_none() {
+                let Some(l) = self.live.as_ref() else {
                     return; // the talk ends with AudioEnd, which says so
+                };
+                if l.client.stopped() && !l.live_on {
+                    return; // a recording the user stopped goes nowhere
                 }
                 self.with_client(|c| c.send_audio(&pcm));
             }
             HostCommand::AudioEnd { pointer: p } => {
-                if self.live.is_none() {
+                let Some(l) = self.live.as_mut() else {
                     self.post(HostEvent::Notice(NOT_CONNECTED.into()));
                     return;
+                };
+                if l.client.stopped() {
+                    // Stopped since the press (Esc twice, Stop, a takeover):
+                    // an automatic end (the cap, a stall, the release) is not
+                    // a new request, so nothing is planned from it.
+                    return;
                 }
-                if let Some(l) = self.live.as_mut() {
-                    resume_after_stop(l);
-                    l.task_active = true;
-                }
+                l.task_active = true;
                 self.with_client(|c| c.audio_end(point(p)));
             }
             HostCommand::LiveStart { provider, speak } => {
@@ -603,6 +619,7 @@ impl<F: SessionFactory> Worker<F> {
             last_state: None,
             task_active: false,
             live_fps: None,
+            live_on: false,
             just_acked: false,
             shown: None,
             stop_said: false,
@@ -814,6 +831,7 @@ impl<F: SessionFactory> Worker<F> {
             BrainEvent::InkDraw(ink) => ink_op(&ink, l.client.latest_mapping().as_ref()).map(HostEvent::Draw),
             BrainEvent::LiveState(s) => {
                 l.live_fps = if s.on { s.fps } else { None };
+                l.live_on = s.on;
                 Some(HostEvent::Live(s))
             }
             BrainEvent::LiveTranscript(t) => Some(HostEvent::Transcript(t)),
@@ -1496,6 +1514,50 @@ mod tests {
         b.expect(ev::INPUT_NACK);
         r.events();
         (b, seq)
+    }
+
+    #[test]
+    fn a_stop_during_push_to_talk_is_not_undone_by_audio_end() {
+        let mut r = Rig::new("talk-stop", true);
+        let (mut b, _) = r.open(spec());
+        b.expect(ev::MEMORY_SET);
+        r.ticks(1);
+        let seq = b
+            .drain()
+            .iter()
+            .find(|(k, _)| k == ev::FRAME_META)
+            .map(|(_, d)| d["seq"].as_u64().unwrap())
+            .unwrap();
+        // The mic button (a toggle) records; then Esc twice / Stop.
+        r.w.handle(HostCommand::AudioBegin);
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        assert!(b.drain().iter().any(|(k, _)| k == "media"), "talk audio flows");
+        r.w.handle(HostCommand::Stop);
+        b.expect(ev::INPUT_NACK);
+        r.events();
+        // Audio after the stop and an automatic end (the 120 s cap, a
+        // stall, the release) neither reach the brain nor resume.
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        r.w.handle(HostCommand::AudioEnd { pointer: None });
+        r.ticks(1);
+        let sent = b.drain();
+        assert!(!sent.iter().any(|(k, _)| k == "media"), "{sent:?}");
+        assert!(!sent.iter().any(|(k, _)| k == ev::INPUT_AUDIO_END), "{sent:?}");
+        // Commands are still refused: the session did not resume.
+        b.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c1", "line": "click 5 5", "frame_seq": seq}]}),
+        );
+        r.ticks(2);
+        let results = b.expect(ev::COMMAND_RESULTS);
+        assert_eq!(results["results"][0]["ok"], false, "{results}");
+        // A new press is a new request: audio and its end flow again.
+        r.w.handle(HostCommand::AudioBegin);
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        r.w.handle(HostCommand::AudioEnd { pointer: None });
+        let sent = b.drain();
+        assert!(sent.iter().any(|(k, _)| k == "media"), "{sent:?}");
+        assert!(sent.iter().any(|(k, _)| k == ev::INPUT_AUDIO_END), "{sent:?}");
     }
 
     #[test]

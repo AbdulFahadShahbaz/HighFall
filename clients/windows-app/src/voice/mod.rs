@@ -288,6 +288,12 @@ impl Voice {
             });
             return Err(full.to_string());
         }
+        if !live {
+            // A press is a new request (Mac `startListening` resumes after
+            // its readiness check): the host clears a stop before the
+            // first chunk. AudioEnd never does.
+            send(&self.host, HostCommand::AudioBegin);
+        }
         if let Ok(mut k) = self.kept.lock() {
             k.begin(!live && self.recognizer.is_some());
         }
@@ -456,7 +462,13 @@ impl Voice {
                 let a = self.live.on_activity(a, self.busy);
                 self.run_live(a);
             }
-            HostEvent::Stopped { .. } | HostEvent::TookOver => self.hush(),
+            HostEvent::Stopped { .. } | HostEvent::TookOver => {
+                self.hush();
+                // A push to talk in progress ends with nothing sent: the
+                // cap, a stall or the release must not plan from it.
+                let a = self.talk.abort();
+                let _ = self.run_talk(a);
+            }
             // Disconnected on purpose: Live ends. A drop (Unreachable,
             // Connecting) keeps it; the next Created starts it again.
             HostEvent::Status(crate::contracts::ConnStatus::Off) => {
@@ -582,6 +594,7 @@ mod tests {
     impl HostApi for FakeHost {
         fn send(&self, c: HostCommand) {
             let s = match c {
+                HostCommand::AudioBegin => "begin".into(),
                 HostCommand::AudioChunk(b) => format!("chunk {}", b.len()),
                 HostCommand::AudioEnd { pointer } => format!("end {pointer:?}"),
                 HostCommand::Stop => "stop".into(),
@@ -699,7 +712,11 @@ mod tests {
         assert_eq!(r.mic.take(), vec!["mic started Some(\"{mic}\")"]);
         assert_eq!(r.speech.take(), vec!["speech stopped"], "talk silences first");
         r.voice.end_talk(Some((3.0, 4.0)));
-        assert_eq!(r.host.take(), vec!["chunk 1920", "chunk 100", "end Some((3.0, 4.0))"]);
+        assert_eq!(
+            r.host.take(),
+            vec!["begin", "chunk 1920", "chunk 100", "end Some((3.0, 4.0))"],
+            "the press resumes first"
+        );
         let ev = r.events.lock().unwrap().clone();
         assert!(ev.contains(&VoiceEvent::Listening(true)) && ev.contains(&VoiceEvent::Level(0.5)));
         assert_eq!(ev.last(), Some(&VoiceEvent::Listening(false)));
@@ -719,7 +736,7 @@ mod tests {
         r.now.fetch_add(talk::MAX_TALK_MS, Ordering::SeqCst);
         r.voice.tick();
         assert!(!r.voice.listening());
-        assert_eq!(r.host.take(), vec!["chunk 1920", "chunk 100", "end None"]);
+        assert_eq!(r.host.take(), vec!["begin", "chunk 1920", "chunk 100", "end None"]);
     }
 
     #[test]
@@ -752,7 +769,10 @@ mod tests {
                 Some((1.0, 2.0)),
             )
             .unwrap();
-        assert_eq!(r.host.take(), vec!["chunk 1920", "chunk 100", "end Some((1.0, 2.0))"]);
+        assert_eq!(
+            r.host.take(),
+            vec!["begin", "chunk 1920", "chunk 100", "end Some((1.0, 2.0))"]
+        );
         // Changing the chord mid-press ends the recording.
         r.voice.on_key_edge(down, None).unwrap();
         r.voice.set_talk_chord(None);
@@ -790,6 +810,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_push_to_talk_closes_the_mic_and_sends_no_end() {
+        for stop in [HostEvent::Stopped { by_user: true }, HostEvent::TookOver] {
+            let mut r = rig(false, MicAccess::Allowed);
+            // The box's mic button: a toggle, not held.
+            r.voice.toggle_talk(None).unwrap();
+            assert!(r.voice.listening());
+            r.host.take();
+            r.voice.on_host_event(&stop);
+            assert!(!r.voice.listening(), "{stop:?} ends the recording");
+            assert_eq!(r.mic.take().last().map(String::as_str), Some("mic stopped"));
+            // Neither the cap, a stall nor a release sends input.audio.end.
+            r.now.fetch_add(talk::MAX_TALK_MS + MIC_STOP_AFTER_MS, Ordering::SeqCst);
+            r.voice.tick();
+            r.voice.end_talk(Some((1.0, 1.0)));
+            let sent = r.host.take();
+            assert!(!sent.iter().any(|c| c.starts_with("end")), "{stop:?}: {sent:?}");
+            // The next press is a new request: it resumes and records again.
+            r.voice.toggle_talk(None).unwrap();
+            assert_eq!(r.host.take().first().map(String::as_str), Some("begin"));
+        }
+    }
+
+    #[test]
     fn push_to_talk_never_sends_past_the_brain_cap() {
         struct Flood;
         struct Done;
@@ -811,8 +854,8 @@ mod tests {
         let sent = r.host.take();
         assert_eq!(
             sent.len(),
-            kept_audio::MAX_BYTES / 1920 + 1,
-            "every chunk up to the cap, then AudioEnd"
+            kept_audio::MAX_BYTES / 1920 + 2,
+            "the begin, every chunk up to the cap, then AudioEnd"
         );
         assert_eq!(sent.last().map(String::as_str), Some("end None"));
     }

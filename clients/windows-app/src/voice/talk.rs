@@ -91,6 +91,16 @@ impl TalkController {
         }
     }
 
+    /// A stop (Esc twice, Stop, a takeover) during a recording: the
+    /// microphone closes and nothing is sent, so nothing is planned from
+    /// what it heard. The press stays latched: its release sends nothing.
+    pub fn abort(&mut self) -> Vec<TalkAction> {
+        match self.since.take() {
+            Some(_) => vec![TalkAction::StopMic],
+            None => Vec::new(),
+        }
+    }
+
     pub fn mic_failed(&mut self) {
         self.since = None;
     }

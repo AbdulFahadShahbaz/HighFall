@@ -101,6 +101,10 @@ pub enum HostCommand {
         kind: TaskActionKind,
         task_id: String,
     },
+    /// A push to talk began (the user pressed the talk chord or the mic
+    /// button): a new request, so a stop is cleared (Mac `startListening`
+    /// calls `resumeInput`). Sent before the microphone opens.
+    AudioBegin,
     /// 24 kHz mono s16le PCM, one chunk of push-to-talk (core send_audio).
     AudioChunk(Vec<u8>),
     AudioEnd {
