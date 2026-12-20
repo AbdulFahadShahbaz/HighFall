@@ -1718,7 +1718,7 @@ fn run_later(l: Later) {
             };
             let (title, enabled, back) = with_app(|a| {
                 let (t, e) = a.updates.menu();
-                (t, e, a.installer.rollback().map(|(v, _, _)| v))
+                (t, e, a.installer.rollback(system::updates::CURRENT).map(|(v, _, _)| v))
             })
             .unwrap_or_else(|| ("Check for Updates\u{2026}".into(), false, None));
             let items = tray::menu(Some((title.as_str(), enabled)), back.as_deref());
@@ -1731,7 +1731,7 @@ fn run_later(l: Later) {
                 Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
                 Some(tray::ID_QUIT) => run_later(Later::Do(Do::Quit)),
                 Some(tray::ID_ROLLBACK) => {
-                    let v = with_app(|a| a.installer.rollback().map(|(v, _, _)| v)).flatten();
+                    let v = with_app(|a| a.installer.rollback(system::updates::CURRENT).map(|(v, _, _)| v)).flatten();
                     if let Some(v) = v
                         && pages::win::confirm_box(
                             hwnd,

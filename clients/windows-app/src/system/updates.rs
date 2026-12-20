@@ -598,25 +598,39 @@ impl Installer {
         }
         s.brain_failures += 1;
         let _ = self.save(&s);
-        match &s.previous_msi {
-            Some(p) if s.brain_failures >= FAILURES_BEFORE_ROLLBACK && Path::new(p).is_file() => {
-                Health::OfferRollback(s.from_version.clone())
-            }
-            _ => Health::Watching(s.brain_failures),
+        if s.brain_failures >= FAILURES_BEFORE_ROLLBACK && self.way_back(&s).is_some() {
+            Health::OfferRollback(s.from_version.clone())
+        } else {
+            Health::Watching(s.brain_failures)
         }
     }
 
-    /// "Go back to vX": the version, its kept MSI and the signer it must
-    /// still carry, when offered.
-    pub fn rollback(&self) -> Option<(String, PathBuf, String)> {
+    /// The kept MSI of `s.from_version`, only where this app keeps it
+    /// (`kept\<from>.msi`, links resolved): update-state.json is a file
+    /// any program of the user can write, so a path it names elsewhere is
+    /// never run.
+    fn way_back(&self, s: &UpdateState) -> Option<PathBuf> {
+        parse_version(&s.from_version)?;
+        let p = PathBuf::from(s.previous_msi.as_deref()?);
+        let want = self.kept_dir().join(format!("{}.msi", s.from_version));
+        let (got, want) = (std::fs::canonicalize(&p).ok()?, std::fs::canonicalize(&want).ok()?);
+        (got == want && got.is_file()).then_some(p)
+    }
+
+    /// "Go back to vX" for the running version `current`: the version, its
+    /// kept MSI and the signer recorded for it, when offered. Only the build
+    /// the state was written for offers it (a build already rolled back to
+    /// does not offer itself), and only after its brain failed twice. The
+    /// recorded signer is still pinned to this Freefall's own before
+    /// anything runs (`install_rollback`).
+    pub fn rollback(&self, current: &str) -> Option<(String, PathBuf, String)> {
         let s = self.load()?;
-        let p = PathBuf::from(s.previous_msi?);
+        if s.to_version != current || s.healthy || s.brain_failures < FAILURES_BEFORE_ROLLBACK {
+            return None;
+        }
+        let p = self.way_back(&s)?;
         let publisher = s.previous_publisher.filter(|p| !p.is_empty())?;
-        (!s.healthy && s.brain_failures >= FAILURES_BEFORE_ROLLBACK && p.is_file()).then_some((
-            s.from_version,
-            p,
-            publisher,
-        ))
+        Some((s.from_version, p, publisher))
     }
 
     /// After "Later" or a failed install: the download goes.
@@ -681,7 +695,7 @@ pub fn install_rollback(
 ) -> Result<String, String> {
     install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
     let (version, msi, recorded) = inst
-        .rollback()
+        .rollback(CURRENT)
         .ok_or("The previous version is no longer on this computer.")?;
     let publisher = expected_publisher(running, &recorded)?;
     verify(&msi, &publisher)?;
@@ -1040,7 +1054,7 @@ mod tests {
             Health::Watching(2),
             "nothing to go back to"
         );
-        assert_eq!(inst.rollback(), None);
+        assert_eq!(inst.rollback("0.4.0"), None);
 
         // Second update: 0.4.0's MSI is the way back.
         std::fs::create_dir_all(inst.downloads_dir()).unwrap();
@@ -1056,17 +1070,58 @@ mod tests {
         assert_eq!(inst.record_brain(true, "0.9.9"), Health::NothingPending);
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::Watching(1));
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::OfferRollback("0.4.0".into()));
-        let (v, p, publisher) = inst.rollback().unwrap();
+        let (v, p, publisher) = inst.rollback("0.5.0").unwrap();
         assert_eq!((v.as_str(), publisher.as_str()), ("0.4.0", "Freefall Labs"));
         assert_eq!(std::fs::read(p).unwrap(), b"msi 0.4.0");
+        // Once 0.4.0 runs again it does not offer to go back to itself.
+        assert_eq!(inst.rollback("0.4.0"), None);
+        assert_eq!(inst.rollback("0.6.0"), None);
         // A good start confirms it for good.
         let mut st = inst.load().unwrap();
         st.brain_failures = 0;
         inst.save(&st).unwrap();
         assert_eq!(inst.record_brain(true, "0.5.0"), Health::Confirmed);
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::Confirmed);
-        assert_eq!(inst.rollback(), None);
+        assert_eq!(inst.rollback("0.5.0"), None);
         assert!(inst.stage(&dl, "0.5", "0.6.0", "Freefall Labs").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forged_state_offers_no_way_back() {
+        let dir = scratch("forged");
+        let inst = Installer::new(dir.join("Updates"));
+        std::fs::create_dir_all(inst.kept_dir()).unwrap();
+        std::fs::write(inst.kept_dir().join("0.4.0.msi"), b"kept").unwrap();
+        let elsewhere = dir.join("other-vendor.msi");
+        std::fs::write(&elsewhere, b"signed by someone").unwrap();
+        let forged = |previous: &Path, from: &str| UpdateState {
+            from_version: from.into(),
+            to_version: CURRENT.into(),
+            installed_msi: String::new(),
+            previous_msi: Some(previous.display().to_string()),
+            installed_publisher: String::new(),
+            previous_publisher: Some("Someone".into()),
+            launches: 0,
+            brain_failures: 2,
+            healthy: false,
+        };
+        // Any signed MSI elsewhere on disk: never offered.
+        inst.save(&forged(&elsewhere, "0.4.0")).unwrap();
+        assert_eq!(inst.rollback(CURRENT), None);
+        assert_eq!(inst.record_brain(false, CURRENT), Health::Watching(3));
+        // Another kept file than the one for `from`: refused too.
+        inst.save(&forged(&inst.kept_dir().join("0.4.0.msi"), "0.3.9")).unwrap();
+        assert_eq!(inst.rollback(CURRENT), None);
+        // A version that is not one (a path in disguise): refused.
+        inst.save(&forged(&elsewhere, "..\\..\\other-vendor")).unwrap();
+        assert_eq!(inst.rollback(CURRENT), None);
+        // The real kept file is offered, its signer still to be pinned.
+        inst.save(&forged(&inst.kept_dir().join("0.4.0.msi"), "0.4.0")).unwrap();
+        assert!(inst.rollback(CURRENT).is_some());
+        let signed = RunningSigner::Signed("Freefall Labs".into());
+        let r = install_rollback(Busy::default(), &inst, &signed, &mut |_, _| Ok(()), &mut |_| Ok(()));
+        assert!(r.unwrap_err().contains("Someone"), "the recorded signer is pinned");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
