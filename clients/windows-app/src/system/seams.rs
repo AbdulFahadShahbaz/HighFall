@@ -8,7 +8,8 @@
 //!   holds the frame (`frames_held`); a bounded background scan finds the
 //!   other password fields of the windows in the frame, refreshed on its
 //!   own cadence so the per-frame cost is one focus read.
-//! - The frame gate and cadence (F28): [`frame_gate`] and [`Cadence`].
+//! - The frame gate (F28): [`frame_gate`]; the cadence is
+//!   [`crate::host::Cadence`], on the session worker.
 //!
 //! The scheduling logic is pure and tested with fakes; the UI Automation
 //! reads are `freefall_windows::win::secure_scan`.
@@ -104,7 +105,7 @@ pub fn scan_targets(raws: &[RawWindow], region: [f64; 4], own_pid: u32, max: usi
 /// How many windows one scan walks.
 pub const SCAN_WINDOWS: usize = 12;
 
-// --- Frame gate and cadence -----------------------------------------------
+// --- Frame gate ------------------------------------------------------------
 
 /// A frame goes out at least this often even when nothing changed (the
 /// session worker's capture and the self-test use the same gate).
@@ -113,68 +114,6 @@ pub const HEARTBEAT_MS: u64 = 3000;
 /// The gate the app's capture uses (256x160 luma, threshold 6, heartbeat).
 pub fn frame_gate() -> FrameGate {
     FrameGate::new(DEFAULT_THRESHOLD, HEARTBEAT_MS)
-}
-
-/// When the next frame is taken (F28): 1 fps while idle, at once after the
-/// brain acknowledged commands (the screen it acted on), and the live fps
-/// while Live runs.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Cadence {
-    pub live_fps: Option<f64>,
-    last_ms: Option<u64>,
-    ack_pending: bool,
-}
-
-pub const IDLE_FRAME_MS: u64 = 1000;
-/// Never faster than this, whatever Live asks.
-pub const MIN_FRAME_MS: u64 = 100;
-
-impl Default for Cadence {
-    fn default() -> Self {
-        Cadence::new()
-    }
-}
-
-impl Cadence {
-    pub fn new() -> Self {
-        Cadence {
-            live_fps: None,
-            last_ms: None,
-            ack_pending: false,
-        }
-    }
-
-    /// Command results went out: the next frame shows their effect.
-    pub fn on_ack(&mut self) {
-        self.ack_pending = true;
-    }
-
-    /// live.state's fps (None or 0 when Live stops).
-    pub fn set_live_fps(&mut self, fps: Option<f64>) {
-        self.live_fps = fps.filter(|f| f.is_finite() && *f > 0.0);
-    }
-
-    fn interval_ms(&self) -> u64 {
-        match self.live_fps {
-            Some(f) => ((1000.0 / f) as u64).max(MIN_FRAME_MS),
-            None => IDLE_FRAME_MS,
-        }
-    }
-
-    /// Milliseconds until the next capture (0: now).
-    pub fn wait_ms(&self, now: u64) -> u64 {
-        let Some(last) = self.last_ms else { return 0 };
-        if self.ack_pending || now < last {
-            return 0;
-        }
-        self.interval_ms().saturating_sub(now - last)
-    }
-
-    /// A capture was taken at `now`.
-    pub fn taken(&mut self, now: u64) {
-        self.last_ms = Some(now);
-        self.ack_pending = false;
-    }
 }
 
 // --- Windows --------------------------------------------------------------
@@ -411,22 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn cadence_idle_ack_and_live() {
-        let mut c = Cadence::new();
-        assert_eq!(c.wait_ms(0), 0, "first frame now");
-        c.taken(1000);
-        assert_eq!(c.wait_ms(1200), 800, "idle: 1 fps");
-        assert_eq!(c.wait_ms(2500), 0);
-        c.on_ack();
-        assert_eq!(c.wait_ms(1001), 0, "after an ack: now");
-        c.taken(1001);
-        c.set_live_fps(Some(4.0));
-        assert_eq!(c.wait_ms(1101), 150);
-        c.set_live_fps(Some(100.0));
-        assert_eq!(c.wait_ms(1001), MIN_FRAME_MS, "capped");
-        c.set_live_fps(Some(0.0));
-        assert_eq!(c.live_fps, None);
-        assert_eq!(c.wait_ms(500), 0, "clock went back");
+    fn the_frame_gate_skips_unchanged_frames_until_the_heartbeat() {
         let mut g = frame_gate();
         let img = white();
         assert_eq!(g.check(&img, 0), Some(None), "first frame whole");

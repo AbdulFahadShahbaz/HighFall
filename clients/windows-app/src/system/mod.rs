@@ -3,9 +3,10 @@
 //! self-test and screenshots.
 //!
 //! - [`seams`]: what the session worker (P1) installs on its `Client` and
-//!   capture: `opener`, `clipboard`, `mask_filter` (F27), `frame_gate` and
-//!   [`seams::Cadence`] (F28). The Win32 halves live in clients/windows
-//!   (`win::launch`, `win::clipboard_image`, `win::secure_scan`).
+//!   capture: `opener`, `clipboard`, `mask_filter` (F27) and `frame_gate`
+//!   (F28; the cadence is [`crate::host::Cadence`]). The Win32 halves live
+//!   in clients/windows (`win::launch`, `win::clipboard_image`,
+//!   `win::secure_scan`).
 //! - [`updates`]: `update check|download` through the brain, the two
 //!   questions, the install gate, rollback, msiexec after exit (F20).
 //! - [`update_flow`]: the update flow as a state machine (the tray item,
