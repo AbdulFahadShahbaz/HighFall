@@ -54,6 +54,8 @@ use crate::store::history::{TaskBook, unix_ms};
 use crate::store::memory::MemoryStore;
 use crate::store::{self, Paths, Store};
 use crate::system;
+use crate::system::update_flow::{UpdateAct, UpdateFlow};
+use crate::system::updates::UpdateInfo;
 use crate::voice::{self, Generation, Speaker, Voice, VoiceDeps, VoiceEvent};
 use crate::{AppArgs, shell::ui_kit::wide};
 
@@ -140,6 +142,8 @@ enum Later {
     },
     /// Reload an open History window (it reads the task book back).
     RefreshHistory,
+    /// An update question (Download? / Restart and install?).
+    UpdateAsk(UpdateAct),
 }
 
 struct App {
@@ -187,6 +191,9 @@ struct App {
     /// thread; None: not read yet or changed.
     notes: Option<Vec<(String, String)>>,
     notes_loading: bool,
+    /// The update flow and the folder of its MSIs and state.
+    updates: UpdateFlow,
+    installer: system::updates::Installer,
 }
 
 thread_local! {
@@ -306,6 +313,8 @@ impl App {
         if store::settle_provider(&mut s, &vault.accounts(), &picks) {
             let _ = store.update(s);
         }
+        let installer = system::updates::Installer::new(paths.updates.clone());
+        installer.record_launch(system::updates::CURRENT);
         let mut book = TaskBook::load(&paths.history);
         let offset = utc_offset_min();
         book.set_utc_offset_min(offset);
@@ -450,6 +459,8 @@ impl App {
             jobs: queue(),
             notes: None,
             notes_loading: false,
+            updates: UpdateFlow::new(),
+            installer,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -506,6 +517,9 @@ impl App {
                 // Alive: the session's own retries carry on.
             }
             Ok((url, token, notes)) => {
+                if token.is_some() {
+                    self.brain_health(true);
+                }
                 for n in notes {
                     self.notice(&n);
                 }
@@ -513,6 +527,7 @@ impl App {
                 self.connect();
             }
             Err(e) => {
+                self.brain_health(false);
                 let reason = crate::host::plain_reason(&e);
                 self.model
                     .apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
@@ -803,6 +818,9 @@ impl App {
         if self.tray.is_none() && self.slow_ticks % 5 == 0 {
             self.ensure_tray();
         }
+        if self.slow_ticks % 60 == 30 {
+            self.daily_update_check();
+        }
         if app::session_mode(&self.settings()) == Mode::Drive && self.session.is_some() {
             // SAFETY: a plain read of the foreground window.
             let fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -936,30 +954,170 @@ impl App {
         }
     }
 
-    fn check_updates(&mut self) {
-        let Ok(exe) = std::env::current_exe() else { return };
-        let Some(python) = crate::host::brain_manager::find_python(&exe) else {
-            self.notice("Updates come with the installed Freefall (no bundled brain here).");
-            return;
-        };
-        let target = self.hwnd.0 as isize;
-        let q = self.voice_q.clone();
-        std::thread::spawn(move || {
-            let mut r = system::updates::PythonRunner { python, env: vec![] };
-            let info = system::updates::check(&mut r, env!("CARGO_PKG_VERSION"));
-            let line = match info {
-                system::updates::UpdateInfo::Available(o) => format!(
-                    "Freefall {} is available. Get it from the release page or the next installer.",
-                    o.version
-                ),
-                system::updates::UpdateInfo::UpToDate(_) => "Freefall is up to date.".into(),
-                other => format!("Could not check for updates: {other:?}"),
-            };
-            if let Ok(mut g) = q.lock() {
-                g.push_back(VoiceEvent::Notice(line));
+    // ---- updates (F20): the flow decides (system::update_flow), this
+    // carries it out: jobs for the check and the download, Yes/No boxes
+    // for the questions (with the state released), the install gate.
+
+    /// The tray item or Settings > Check for updates.
+    fn update_click(&mut self) {
+        let act = self.updates.clicked();
+        self.run_update(act);
+    }
+
+    fn update_python(&self) -> Option<std::path::PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        crate::host::brain_manager::find_python(&exe)
+    }
+
+    fn run_update(&mut self, act: UpdateAct) {
+        match act {
+            UpdateAct::None => {}
+            UpdateAct::Tell(line) => self.notice(&line),
+            UpdateAct::Check => {
+                let Some(python) = self.update_python() else {
+                    let act = self.updates.checked(UpdateInfo::NoBuild(
+                        "Updates come with the installed Freefall (no bundled brain here).".into(),
+                    ));
+                    return self.run_update(act);
+                };
+                let mut s = self.settings();
+                s.extra
+                    .insert(system::update_flow::LAST_CHECK_KEY.into(), serde_json::json!(unix_ms() / 1000));
+                let _ = self.store.update(s);
+                spawn_job(
+                    &self.jobs,
+                    self.hwnd,
+                    move || {
+                        let mut r = system::updates::PythonRunner { python, env: vec![] };
+                        system::updates::check(&mut r, system::updates::CURRENT)
+                    },
+                    |info| {
+                        with_app(|a| {
+                            let act = a.updates.checked(info);
+                            a.run_update(act);
+                        });
+                    },
+                );
             }
-            wake(target, WM_APP_VOICE);
-        });
+            ask @ (UpdateAct::AskDownload(_) | UpdateAct::AskRestart(_)) => {
+                self.later.push_back(Later::UpdateAsk(ask));
+            }
+            UpdateAct::Download(_) => {
+                let Some(python) = self.update_python() else {
+                    let act = self.updates.downloaded(UpdateInfo::NoBuild(
+                        "Updates come with the installed Freefall (no bundled brain here).".into(),
+                    ));
+                    return self.run_update(act);
+                };
+                let dir = self.installer.downloads_dir();
+                let (jobs, target) = (self.jobs.clone(), self.hwnd.0 as isize);
+                spawn_job(
+                    &self.jobs,
+                    self.hwnd,
+                    move || {
+                        let mut r = system::updates::PythonRunner { python, env: vec![] };
+                        let mut last = None;
+                        system::updates::download(&mut r, system::updates::CURRENT, &dir, &mut |done, total| {
+                            let pct = system::updates::percent(done, total);
+                            if last != Some(pct) {
+                                last = Some(pct);
+                                if let Ok(mut g) = jobs.lock() {
+                                    g.push_back(Box::new(move || {
+                                        with_app(|a| a.updates.progress(done, total));
+                                    }));
+                                }
+                                wake(target, WM_APP_JOB);
+                            }
+                        })
+                    },
+                    |info| {
+                        with_app(|a| {
+                            let act = a.updates.downloaded(info);
+                            a.run_update(act);
+                        });
+                    },
+                );
+            }
+            UpdateAct::Install(offer) => {
+                let busy = system::updates::Busy {
+                    task: self.model.task_running(),
+                    confirm_open: self.model.confirm.is_some(),
+                    held_keys: self.voice.listening(),
+                    pending_text: false,
+                };
+                let Ok(exe) = std::env::current_exe() else { return };
+                let r = system::install_downloaded(
+                    &offer,
+                    busy,
+                    &self.installer,
+                    &mut |msi, publisher| system::verify_msi(msi, publisher),
+                    &mut |msi| system::schedule_install(msi, &exe),
+                );
+                match r {
+                    Ok(_) => {
+                        self.notice("Freefall quits now; Windows installs the update and Freefall opens again.");
+                        self.later.push_back(Later::Do(Do::Quit));
+                    }
+                    Err(e) => {
+                        if e != system::updates::STOP_TASK_FIRST {
+                            self.installer.clean_downloads();
+                        }
+                        let act = self.updates.install_failed(&e);
+                        self.run_update(act);
+                    }
+                }
+            }
+        }
+        if !self.later.is_empty() {
+            wake(self.hwnd.0 as isize, WM_APP_LATER);
+        }
+    }
+
+    /// "Go back to vX" (offered after the new build's brain failed twice).
+    fn rollback(&mut self) {
+        let busy = system::updates::Busy {
+            task: self.model.task_running(),
+            confirm_open: self.model.confirm.is_some(),
+            held_keys: self.voice.listening(),
+            pending_text: false,
+        };
+        let Ok(exe) = std::env::current_exe() else { return };
+        let r = system::install_rollback(
+            busy,
+            &self.installer,
+            &mut |msi, publisher| system::verify_msi(msi, publisher),
+            &mut |msi| system::schedule_install(msi, &exe),
+        );
+        match r {
+            Ok(v) => {
+                self.notice(&format!("Freefall quits now; Windows installs Freefall {v} and it opens again."));
+                self.later.push_back(Later::Do(Do::Quit));
+                wake(self.hwnd.0 as isize, WM_APP_LATER);
+            }
+            Err(e) => self.notice(&e),
+        }
+    }
+
+    /// The daily check (Settings: Check for updates once a day; off by
+    /// default), from the slow timer.
+    fn daily_update_check(&mut self) {
+        let s = self.settings();
+        let last = s
+            .extra
+            .get(system::update_flow::LAST_CHECK_KEY)
+            .and_then(serde_json::Value::as_u64);
+        let act = self.updates.daily(s.update_daily_check, last, unix_ms() / 1000);
+        self.run_update(act);
+    }
+
+    /// How the app's brain started after an update (rollback health).
+    fn brain_health(&mut self, ok: bool) {
+        let health = self.installer.record_brain(ok, system::updates::CURRENT);
+        if let system::updates::Health::OfferRollback(v) = health {
+            self.notice(&format!(
+                "Freefall's brain failed to start twice since the update. Go back to Freefall {v} from the tray menu."
+            ));
+        }
     }
 
     fn refresh_recent(&mut self) {
@@ -1175,6 +1333,23 @@ fn run_later(l: Later) {
         }
         Later::Consent(q) => ask_consent(hwnd, q),
         Later::RefreshHistory => pages::refresh_history(),
+        Later::UpdateAsk(ask) => {
+            let (question, restart) = match &ask {
+                UpdateAct::AskDownload(o) => (system::updates::download_question(o), false),
+                UpdateAct::AskRestart(o) => (system::updates::restart_question(o), true),
+                _ => return,
+            };
+            // Later (No) is the default answer.
+            let yes = pages::win::confirm_box(hwnd, "Freefall update", &format!("{}\n\n{}", question.0, question.1));
+            with_app(|a| {
+                let next = if restart {
+                    a.updates.answer_restart(yes)
+                } else {
+                    a.updates.answer_download(yes)
+                };
+                a.run_update(next);
+            });
+        }
         Later::Menu { x, y } => {
             let Some(tray) = with_app(|a| {
                 let t = a.tray.take();
@@ -1184,7 +1359,12 @@ fn run_later(l: Later) {
             .flatten() else {
                 return;
             };
-            let items = tray::menu(Some(("Check for updates\u{2026}", true)), None);
+            let (title, enabled, back) = with_app(|a| {
+                let (t, e) = a.updates.menu();
+                (t, e, a.installer.rollback().map(|(v, _, _)| v))
+            })
+            .unwrap_or_else(|| ("Check for Updates\u{2026}".into(), false, None));
+            let items = tray::menu(Some((title.as_str(), enabled)), back.as_deref());
             let picked = tray.show_menu(&items, x, y);
             with_app(|a| {
                 a.tray = Some(tray);
@@ -1193,8 +1373,20 @@ fn run_later(l: Later) {
             match picked {
                 Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
                 Some(tray::ID_QUIT) => run_later(Later::Do(Do::Quit)),
+                Some(tray::ID_ROLLBACK) => {
+                    let v = with_app(|a| a.installer.rollback().map(|(v, _, _)| v)).flatten();
+                    if let Some(v) = v
+                        && pages::win::confirm_box(
+                            hwnd,
+                            "Freefall",
+                            &format!("Go back to Freefall {v}? Freefall quits and Windows installs it."),
+                        )
+                    {
+                        with_app(|a| a.rollback());
+                    }
+                }
                 Some(tray::ID_CHECK_UPDATES) => {
-                    with_app(|a| a.check_updates());
+                    with_app(|a| a.update_click());
                 }
                 _ => {}
             }
@@ -1500,7 +1692,7 @@ impl PagesHost for AppPages {
                 Ok(None)
             }
             Action::CheckUpdates => {
-                with_app(|x| x.check_updates());
+                with_app(|x| x.update_click());
                 Ok(Some("Checking for updates…".into()))
             }
             Action::Permissions => {

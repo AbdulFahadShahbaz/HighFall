@@ -8,6 +8,8 @@
 //!   (`win::launch`, `win::clipboard_image`, `win::secure_scan`).
 //! - [`updates`]: `update check|download` through the brain, the two
 //!   questions, the install gate, rollback, msiexec after exit (F20).
+//! - [`update_flow`]: the update flow as a state machine (the tray item,
+//!   the questions, the daily check).
 //! - [`win_trust`]: the MSI's Authenticode signer against the manifest.
 //! - [`elevation`]: the elevated-foreground notice (W-ELEVATION).
 //! - [`self_test`] and [`shot`]: `--self-test DIR` and `--shot NAME` (F36).
@@ -17,6 +19,7 @@ pub mod elevation;
 pub mod seams;
 pub mod self_test;
 pub mod shot;
+pub mod update_flow;
 pub mod updates;
 pub mod win_trust;
 
