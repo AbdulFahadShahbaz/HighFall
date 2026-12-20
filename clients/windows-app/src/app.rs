@@ -355,6 +355,26 @@ pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
     }
 }
 
+/// Holds back a request while no session can open (Background or Private
+/// mode with no app picked): no text goes to the worker (it would answer
+/// "not connected") and the microphone does not open for nothing. True
+/// when a request was held, so the request line says why instead.
+pub fn hold_when_blocked(dos: Vec<Do>, blocked: bool) -> (Vec<Do>, bool) {
+    if !blocked {
+        return (dos, false);
+    }
+    let mut held = false;
+    let kept = dos
+        .into_iter()
+        .filter(|d| {
+            let request = matches!(d, Do::Host(HostCommand::SendText { .. }) | Do::Talk(true));
+            held |= request;
+            !request && !matches!(d, Do::Talk(false))
+        })
+        .collect();
+    (kept, held)
+}
+
 /// A click on the box's card: the model offer's buttons (take its model,
 /// or Settings > Models), else the mode card's fix (Drive through its
 /// consent, Background, or the app picker).
@@ -851,6 +871,22 @@ mod tests {
             on_command(CommandAction::CopyAnswer("a".into()), &s),
             vec![Do::Copy("a".into())]
         );
+    }
+
+    #[test]
+    fn nothing_is_sent_or_heard_while_no_session_can_open() {
+        let s = settings();
+        let send = on_command(CommandAction::Submit("open notepad".into()), &s);
+        let (kept, held) = hold_when_blocked(send.clone(), true);
+        assert!(held && kept.is_empty(), "no text to a worker with no session");
+        assert_eq!(hold_when_blocked(send.clone(), false), (send, false));
+        let (kept, held) = hold_when_blocked(on_shell(ShellAction::TalkBegin), true);
+        assert!(held, "the press is said");
+        assert_eq!(kept, vec![Do::StopSpeech], "and the microphone stays closed");
+        let (kept, held) = hold_when_blocked(on_shell(ShellAction::TalkEnd), true);
+        assert!(!held && kept.is_empty());
+        let (kept, held) = hold_when_blocked(on_shell(ShellAction::StopTask), true);
+        assert!(!held && kept.len() == 3, "Stop still works");
     }
 
     #[test]

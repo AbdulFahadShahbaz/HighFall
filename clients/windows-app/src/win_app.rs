@@ -223,6 +223,11 @@ struct App {
     /// A mode the session uses instead of the saved one, never saved: the
     /// onboarding practice's dry run (Mac `forcedMode`).
     forced_mode: Option<Mode>,
+    /// The practice's request, sent once its session is open (sent before,
+    /// the worker would only answer "not connected").
+    practice_text: Option<String>,
+    /// "Freefall recovered from an internal error" was said (once a run).
+    recovered_said: bool,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -540,6 +545,8 @@ impl App {
             overlay_error: None,
             brain_error: None,
             forced_mode: None,
+            practice_text: None,
+            recovered_said: false,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -707,10 +714,23 @@ impl App {
         wake(self.hwnd.0 as isize, WM_APP_LATER);
     }
 
+    /// The practice's request to its open session.
+    fn send_practice(&mut self, text: String) {
+        self.handle.send(HostCommand::SendText {
+            text,
+            replay: false,
+            spoken: false,
+            pointer: None,
+        });
+        self.model.feedback.submitted(&ConnStatus::Ready, None, now());
+        self.push_feedback();
+    }
+
     /// The practice's forced mode ends: the session goes back to the saved
     /// mode (reopened when `reopen` and onboarding is done; closed while it
     /// is not, as nothing may run before it ends).
     fn end_forced_mode(&mut self, reopen: bool) {
+        self.practice_text = None;
         if self.forced_mode.take().is_none() {
             return;
         }
@@ -853,6 +873,7 @@ impl App {
     fn on_host_event(&mut self, e: HostEvent) {
         let now_ms = now();
         let s = self.settings();
+        let mut practice_over = false;
         match &e {
             HostEvent::Created(info) => {
                 self.diag(&format!(
@@ -860,6 +881,9 @@ impl App {
                     app::session_mode(&app::session_settings(&s, self.forced_mode)).as_str()
                 ));
                 self.session = Some(info.clone());
+                if let Some(t) = self.practice_text.take().filter(|_| self.forced_mode.is_some()) {
+                    self.send_practice(t);
+                }
                 let mode = app::session_mode(&app::session_settings(&s, self.forced_mode));
                 self.book.begin_session(mode.as_str(), unix_ms());
                 let (recipients, _) = recipients_for(info, self.conn.as_ref().map(|c| c.0.as_str()));
@@ -868,9 +892,8 @@ impl App {
                 }
             }
             HostEvent::Task(u) => {
-                if app::forced_mode_ends(self.forced_mode, &u.state) {
-                    self.end_forced_mode(true);
-                }
+                // After the model has seen it (its Done says "dry run").
+                practice_over = app::forced_mode_ends(self.forced_mode, &u.state);
                 self.book.on_task(u, unix_ms());
                 let first_run = !s.onboarded;
                 if store::memory::remembers(u, s.companion.memory_enabled, first_run) {
@@ -962,6 +985,9 @@ impl App {
         }
         self.voice.set_busy(self.model.task_running());
         self.push_feedback();
+        if practice_over {
+            self.end_forced_mode(true);
+        }
     }
 
     /// One line in Logs/app.log: what push to talk did, so a live test
@@ -1009,7 +1035,7 @@ impl App {
                 o.decline_key(injected);
             }
             for a in self.router.on_edge(e, task) {
-                self.run(app::on_shell(a));
+                self.run_request(app::on_shell(a));
             }
         }
     }
@@ -1066,9 +1092,6 @@ impl App {
         self.model
             .feedback
             .talk_down(&self.model.status, problem.as_deref(), now());
-        if let Some(why) = self.model.blocked.clone() {
-            self.model.feedback.fail(&why, now());
-        }
         self.push_feedback();
     }
 
@@ -1107,6 +1130,9 @@ impl App {
         let s = self.settings();
         for a in actions {
             if a == crate::shell::command_box::CommandAction::MicToggled {
+                if !self.voice.listening() && self.say_blocked() {
+                    continue;
+                }
                 // One click is a whole press: never latched (talk.rs toggle).
                 let was_listening = self.voice.listening();
                 if was_listening {
@@ -1127,23 +1153,42 @@ impl App {
                 self.model
                     .feedback
                     .submitted(&self.model.status, problem.as_deref(), now());
-                if let Some(why) = self.model.blocked.clone() {
-                    self.model.feedback.fail(&why, now());
-                }
                 self.push_feedback();
             }
             if a == crate::shell::command_box::CommandAction::Dismiss {
                 self.model.dismiss_answer();
             }
-            self.run(app::on_command(a, &s));
+            self.run_request(app::on_command(a, &s));
         }
         self.refresh();
     }
 
     fn on_hotkey(&mut self, w: WPARAM) {
         if let Some(a) = HotkeyId::from_wparam(w.0).and_then(crate::shell::hotkeys::on_hotkey) {
-            self.run(app::on_shell(a));
+            self.run_request(app::on_shell(a));
         }
+    }
+
+    /// No session can open (no app picked): the request line says why, at
+    /// once. True when blocked.
+    fn say_blocked(&mut self) -> bool {
+        let Some(why) = self.model.blocked.clone() else {
+            return false;
+        };
+        self.diag("request held: no app picked for the session");
+        self.model.feedback.fail(&why, now());
+        self.push_feedback();
+        true
+    }
+
+    /// `run`, holding back typed and spoken requests while no session can
+    /// open (they would only meet "not connected"); the line says why.
+    fn run_request(&mut self, dos: Vec<Do>) {
+        let (kept, held) = app::hold_when_blocked(dos, self.model.blocked.is_some());
+        if held {
+            self.say_blocked();
+        }
+        self.run(kept);
     }
 
     /// Every second: the elevated-window notice in Drive, the speaker's
@@ -1152,7 +1197,7 @@ impl App {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
         // A handler that panicked was caught (and is in app.log): say so,
         // so a part that stopped working is not a mystery.
-        if system::crash_log::take_caught() > 0 {
+        if system::crash_log::take_caught() > 0 && !std::mem::replace(&mut self.recovered_said, true) {
             self.notice("Freefall recovered from an internal error. If something stopped working, quit and open it again (details in Logs/app.log).");
         }
         self.refresh_voice_out();
@@ -2770,14 +2815,14 @@ impl PagesHost for AppPages {
             let shown = app::session_settings(&a.settings(), a.forced_mode);
             sync_model(&mut a.model, &shown);
             if reopen {
+                // Sent when the practice's session is open (`Created`).
+                a.practice_text = Some(text);
+                a.model.feedback.submitted(&ConnStatus::Connecting, None, now());
+                a.push_feedback();
                 a.connect();
+            } else {
+                a.send_practice(text);
             }
-            a.handle.send(HostCommand::SendText {
-                text,
-                replay: false,
-                spoken: false,
-                pointer: None,
-            });
             Ok::<(), String>(())
         })
         .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))

@@ -23,6 +23,25 @@ pub const MAX_BACKTRACE: usize = 8_000;
 
 /// Panics caught by [`guard`] since the app last asked ([`take_caught`]).
 static CAUGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Panics [`guard`] caught this run.
+static CAUGHT_TOTAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Panics written in full so far: past [`MAX_LOGGED`] only a count is kept,
+/// so a handler that panics on every tick cannot flood the disk.
+static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Panics written with their backtrace, per run.
+pub const MAX_LOGGED: u32 = 10;
+
+/// Whether this panic is written in full (the first [`MAX_LOGGED`]), and a
+/// line saying when the rest are not.
+fn log_this_one() -> (bool, Option<&'static str>) {
+    let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    match n.cmp(&MAX_LOGGED) {
+        std::cmp::Ordering::Less => (true, None),
+        std::cmp::Ordering::Equal => (true, Some("more panics this run are not written")),
+        std::cmp::Ordering::Greater => (false, None),
+    }
+}
+
 /// Where [`guard`] notes what it caught (set by [`install`]).
 static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -98,14 +117,20 @@ pub fn install(dir: PathBuf) {
     let earlier = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let t = std::thread::current();
-        let words = panic_words(
-            t.name(),
-            info.location().map(|l| format!("{}:{}", l.file(), l.line())),
-            &payload_text(info.payload()),
-        );
-        let _ = note(&dir, &words);
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let _ = append_block(&dir, &backtrace_block(&bt));
+        let (write, last) = log_this_one();
+        if write {
+            let words = panic_words(
+                t.name(),
+                info.location().map(|l| format!("{}:{}", l.file(), l.line())),
+                &payload_text(info.payload()),
+            );
+            let _ = note(&dir, &words);
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let _ = append_block(&dir, &backtrace_block(&bt));
+            if let Some(l) = last {
+                let _ = note(&dir, l);
+            }
+        }
         earlier(info);
     }));
 }
@@ -117,8 +142,11 @@ pub fn guard<R>(place: &str, fallback: impl FnOnce() -> R, body: impl FnOnce() -
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(r) => r,
         Err(_) => {
+            let n = CAUGHT_TOTAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             CAUGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(dir) = DIR.get() {
+            if n < MAX_LOGGED
+                && let Some(dir) = DIR.get()
+            {
                 let _ = note(dir, &format!("recovered from a panic in {place}"));
             }
             fallback()
