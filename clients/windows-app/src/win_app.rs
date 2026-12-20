@@ -199,6 +199,9 @@ struct App {
     speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
     speech_cancel: Option<crate::host::Cancel>,
     speech_checked: bool,
+    /// "Use my ChatGPT plan" in progress: its Stop and the sign-in page
+    /// Codex printed.
+    chatgpt: Option<(crate::host::Cancel, Arc<Mutex<Option<String>>>)>,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -273,6 +276,7 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
         SetTimer(Some(hwnd), TIMER_SLOW, SLOW_MS, None);
     }
     start(&args);
+    with_app(|a| a.refine_model());
     if let Some(name) = &args.shot {
         shot(name);
     }
@@ -491,6 +495,7 @@ impl App {
             speech: Arc::new(Mutex::new(voice::speech_models::SpeechInstall::new())),
             speech_cancel: None,
             speech_checked: false,
+            chatgpt: None,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -1276,6 +1281,97 @@ impl App {
         self.run_update(act);
     }
 
+    /// A provider the app picked for a fresh install is refined with the
+    /// slow checks (the Codex CLI's sign-in, Ollama's pulled models) on a
+    /// job thread; the better pick is saved, restarting the brain, unless
+    /// the user chose a provider meanwhile (Mac FirstModel.refine).
+    fn refine_model(&mut self) {
+        let picks = store::models::ModelPicks::bundled();
+        if !store::models::should_refine(&self.settings(), &picks) {
+            return;
+        }
+        let saved = self.vault.accounts();
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                let codex = store::agent_cli::account_status(store::AgentCli::Codex);
+                let ollama = store::models::ollama_models(&store::keycheck::LoopbackHttp);
+                store::first_working(&saved, codex == store::agent_cli::AgentAccount::SignedIn, &ollama, &picks)
+            },
+            |pick| {
+                with_app(|a| {
+                    let mut n = a.settings();
+                    if store::models::refine_first_model(&mut n, &pick) {
+                        let _ = a.save(n, SettingsChange::Restart, PageEffect::None);
+                    }
+                });
+            },
+        );
+    }
+
+    /// "Use my ChatGPT plan": `codex login` when Codex is not signed in
+    /// with ChatGPT (on a job thread, Stop by clicking again), then the
+    /// ChatGPT plan provider. The sign-in page Codex prints is opened on
+    /// the user's click (the button, pressed again while it waits).
+    fn chatgpt_sign_in(&mut self) -> Result<Option<String>, String> {
+        if let Some((cancel, url)) = &self.chatgpt {
+            let url = url.lock().ok().and_then(|u| u.clone());
+            return match url {
+                Some(u) => pages::permissions::open_link(&u)
+                    .map(|_| Some("Finish signing in on OpenAI's page; Freefall waits.".into())),
+                None => {
+                    cancel.cancel();
+                    Ok(Some("Sign-in cancelled.".into()))
+                }
+            };
+        }
+        let cancel = crate::host::Cancel::new();
+        let url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        self.chatgpt = Some((cancel.clone(), url.clone()));
+        let (jobs, target) = (self.jobs.clone(), self.hwnd.0 as isize);
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                store::agent_cli::chatgpt_sign_in(&cancel, &mut |u| {
+                    if let Ok(mut g) = url.lock() {
+                        *g = Some(u);
+                    }
+                    if let Ok(mut q) = jobs.lock() {
+                        q.push_back(Box::new(|| {
+                            pages::background_done(Some(
+                                "Codex printed OpenAI's sign-in page: click Use my ChatGPT plan again to open it.",
+                            ))
+                        }));
+                    }
+                    wake(target, WM_APP_JOB);
+                })
+            },
+            |r| {
+                let line = with_app(|a| {
+                    a.chatgpt = None;
+                    match r {
+                        Ok(()) => {
+                            let mut n = a.settings();
+                            n.provider = store::models::CHATGPT_PLAN.into();
+                            n.model = store::models::provider(store::models::CHATGPT_PLAN).default_model.into();
+                            store::models::user_chose(&mut n);
+                            match a.save(n, SettingsChange::Restart, PageEffect::None) {
+                                Ok(()) => "Freefall now plans with your ChatGPT plan.".to_string(),
+                                Err(e) => e,
+                            }
+                        }
+                        Err(why) => why,
+                    }
+                })
+                .unwrap_or_else(|| "Freefall is busy; try again.".into());
+                pages::background_done(Some(&line));
+            },
+        );
+        Ok(Some(store::agent_cli::SignIn::Unchecked.summary().to_string() + "\u{2026}"))
+    }
+
     /// How the app's brain started after an update (rollback health).
     fn brain_health(&mut self, ok: bool) {
         let health = self.installer.record_brain(ok, system::updates::CURRENT);
@@ -1887,6 +1983,9 @@ impl PagesHost for AppPages {
             Action::Permissions => {
                 let _ = pages::permissions::open_mic_settings();
                 Ok(None)
+            }
+            Action::ChatGptSignIn => {
+                with_app(|x| x.chatgpt_sign_in()).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))
             }
             Action::RemoveSpeechModel => {
                 with_app(|x| x.remove_speech()).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))

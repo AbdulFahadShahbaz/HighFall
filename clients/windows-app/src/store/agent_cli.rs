@@ -463,6 +463,107 @@ pub fn find_agent_cli(name: &str) -> Option<PathBuf> {
     find_with(name, explicit.as_deref(), &env, cwd.as_deref(), &|p| p.is_file())
 }
 
+/// The command that runs `cli`'s status check with the trimmed
+/// environment ([`child_env`]), no window and stdin closed.
+pub fn status_command(cli: &Path, which: AgentCli, env: &Env) -> std::process::Command {
+    cli_command(cli, which.status_args(), env)
+}
+
+/// `cli args` with the trimmed environment, no window, stdin closed.
+pub fn cli_command(cli: &Path, args: &[&str], env: &Env) -> std::process::Command {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(args)
+        .env_clear()
+        .envs(child_env(env, cli))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::host::subproc::no_window(&mut cmd);
+    cmd
+}
+
+/// Runs a status `cmd` for `which` (stopped after `wait`) and reduces its
+/// output to a category; the text itself is never kept.
+pub fn run_status(which: AgentCli, cmd: std::process::Command, wait: Duration) -> AgentAccount {
+    let cancel = crate::host::Cancel::after(wait);
+    let mut out = String::new();
+    match crate::host::subproc::run_lines(cmd, &cancel, &mut |l| {
+        out.push_str(l);
+        out.push('\n');
+    }) {
+        Ok(code) => which.classify(code, &out),
+        Err(_) if cancel.is_cancelled() => AgentAccount::TimedOut,
+        Err(_) => AgentAccount::Unknown,
+    }
+}
+
+/// Whether `which` is on this PC and signed in (its own status command,
+/// [`STATUS_TIMEOUT`]). Off the UI thread: it runs a program.
+pub fn account_status(which: AgentCli) -> AgentAccount {
+    let Some(cli) = find_agent_cli(which.binary()) else {
+        return AgentAccount::Missing;
+    };
+    run_status(which, status_command(&cli, which, &process_env()), STATUS_TIMEOUT)
+}
+
+/// The Codex sign-in as "Use my ChatGPT plan" sees it.
+pub fn sign_in_of(a: AgentAccount) -> SignIn {
+    match a {
+        AgentAccount::SignedIn => SignIn::ChatGpt,
+        AgentAccount::ApiKeyOnly => SignIn::ApiKey,
+        AgentAccount::SignedOut => SignIn::SignedOut,
+        AgentAccount::Missing => SignIn::Missing,
+        AgentAccount::Checking => SignIn::Unchecked,
+        AgentAccount::Unknown | AgentAccount::TimedOut => SignIn::Unknown,
+    }
+}
+
+/// "Use my ChatGPT plan": already signed in, done; no Codex CLI, say so;
+/// else `codex login` (Codex opens OpenAI's page itself; `on_url` gets the
+/// sign-in link when it is OpenAI's own, to offer on a click), stopped
+/// after [`SIGN_IN_TIMEOUT`] or on `cancel`, then the status again. Ok
+/// when Codex is signed in with ChatGPT; Err says why not. Off the UI
+/// thread: it runs programs for minutes.
+pub fn chatgpt_sign_in(cancel: &crate::host::Cancel, on_url: &mut dyn FnMut(String)) -> Result<(), String> {
+    let Some(cli) = find_agent_cli(AgentCli::Codex.binary()) else {
+        return Err(SignIn::Missing.summary().into());
+    };
+    let env = process_env();
+    let before = sign_in_of(run_status(AgentCli::Codex, status_command(&cli, AgentCli::Codex, &env), STATUS_TIMEOUT));
+    if before.usable() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let deadline = crate::host::Cancel::after(SIGN_IN_TIMEOUT);
+    let both = crate::host::Cancel::new();
+    let (c1, c2, b) = (cancel.clone(), deadline.clone(), both.clone());
+    std::thread::spawn(move || {
+        while !b.is_cancelled()
+            && !c1.is_cancelled()
+            && !c2.is_cancelled()
+            && started.elapsed() < SIGN_IN_TIMEOUT + STATUS_TIMEOUT
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        b.cancel();
+    });
+    let mut offered = false;
+    let code = crate::host::subproc::run_lines(cli_command(&cli, &SIGN_IN_ARGS, &env), &both, &mut |l| {
+        if !offered && let Some(u) = extract_login_url(l) {
+            offered = true;
+            on_url(u);
+        }
+    })
+    .ok();
+    both.cancel(); // ends the watcher
+    let after = sign_in_of(run_status(AgentCli::Codex, status_command(&cli, AgentCli::Codex, &env), STATUS_TIMEOUT));
+    match sign_in_failure(code, deadline.is_cancelled(), cancel.is_cancelled(), after) {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
 /// The environment a CLI gets: what it needs to run and reach the network,
 /// never the brain's keys; PATH is the CLI's folder plus trusted folders.
 pub fn child_env(env: &Env, cli: &Path) -> Vec<(String, String)> {
@@ -524,6 +625,39 @@ fn child_env_on(env: &Env, cli: &str, win: bool) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in CLI that prints `line` and exits with `code`.
+    fn fake_status(name: &str, line: &str, code: i32) -> std::process::Command {
+        use std::process::Stdio;
+        let dir = crate::host::logs::tests::scratch(name);
+        #[cfg(windows)]
+        let mut cmd = {
+            let p = dir.join("codex.cmd");
+            std::fs::write(&p, format!("@echo off\r\necho {line}\r\nexit /b {code}\r\n")).unwrap();
+            std::process::Command::new(p)
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let p = dir.join("codex.sh");
+            std::fs::write(&p, format!("echo '{line}'\nexit {code}\n")).unwrap();
+            let mut c = std::process::Command::new("sh");
+            c.arg(p);
+            c
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
+
+    #[test]
+    fn a_status_check_reads_only_the_category() {
+        let wait = Duration::from_secs(20);
+        let signed_in = fake_status("codex-in", "Logged in using ChatGPT", 0);
+        assert_eq!(run_status(AgentCli::Codex, signed_in, wait), AgentAccount::SignedIn);
+        let out = fake_status("codex-out", "Not logged in", 1);
+        assert_eq!(run_status(AgentCli::Codex, out, wait), AgentAccount::SignedOut);
+        let missing = std::process::Command::new("D:/no/such/codex.exe");
+        assert_eq!(run_status(AgentCli::Codex, missing, wait), AgentAccount::Unknown);
+    }
 
     fn env() -> Env {
         [

@@ -96,6 +96,10 @@ pub enum Action {
     RemoveSpeechModel,
     /// Stop the speech model download in progress.
     CancelSpeechDownload,
+    /// "Use my ChatGPT plan": the Codex CLI's sign-in (`codex login`),
+    /// then the ChatGPT plan provider. While it runs, a click opens the
+    /// sign-in page Codex printed.
+    ChatGptSignIn,
 }
 
 /// How a control looks and what it holds.
@@ -647,6 +651,17 @@ pub static BINDINGS: &[Binding] = &[
         "Keys stay in Windows Credential Manager. Freefall hands the selected model's key only to the brain it starts on this PC, as that process's environment: never over the network, never to files or logs. Saving a key restarts that brain.",
         None,
         K::Button(Action::SaveKey),
+        Nothing,
+        E::None,
+    ),
+    b(
+        0x1208,
+        Pane::Models,
+        "ChatGPT plan",
+        "Use my ChatGPT plan",
+        "Plans with your ChatGPT plan through the Codex CLI you signed in with. No API key; Freefall only runs the CLI and never reads your Codex sign-in.",
+        None,
+        K::Button(Action::ChatGptSignIn),
         Nothing,
         E::None,
     ),

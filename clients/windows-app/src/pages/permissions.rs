@@ -168,6 +168,22 @@ pub fn permission_status() -> PermissionStatus {
     }
 }
 
+/// Opens an https link in the default browser (the Codex sign-in page).
+/// Only on a click, and only https.
+pub fn open_link(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only https links are opened.".into());
+    }
+    #[cfg(windows)]
+    {
+        win::open_uri(url)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("links open on Windows".into())
+    }
+}
+
 /// Opens Windows Settings at the microphone page. Only on a click.
 pub fn open_mic_settings() -> Result<(), String> {
     #[cfg(windows)]
