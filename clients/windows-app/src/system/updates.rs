@@ -273,10 +273,14 @@ pub fn download(r: &mut dyn UpdateRunner, current: &str, dir: &Path, progress: &
 /// The bundled python running the brain's updater: no window, this
 /// process's environment without any `*_API_KEY` or (release builds)
 /// `FREEFALL_UPDATE_*` test feed (`host::env::is_withheld`), plus `env`
-/// (P1's brain settings such as FREEFALL_PROFILE), killed after the timeout.
+/// (P1's brain settings such as FREEFALL_PROFILE). It runs in a job object
+/// (KILL_ON_JOB_CLOSE), so it dies with the app even after a crash, and
+/// whatever it started goes with it; `cancel` (Quit) or the timeout stops
+/// the whole job.
 pub struct PythonRunner {
     pub python: PathBuf,
     pub env: Vec<(String, String)>,
+    pub cancel: crate::host::Cancel,
 }
 
 impl UpdateRunner for PythonRunner {
@@ -295,20 +299,18 @@ impl UpdateRunner for PythonRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        crate::host::subproc::no_window(&mut cmd);
         let mut child = cmd.spawn().ok()?;
+        // Off Windows there is no job: the timeout still kills python.
+        let mut job = crate::host::win_job::Job::for_child(&child).ok();
         let mut out = child.stdout.take()?;
         let err = child.stderr.take()?;
         let (tx, rx) = mpsc::channel::<Option<(u64, u64)>>();
-        let reader = std::thread::spawn(move || {
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
             let mut s = String::new();
             let _ = out.read_to_string(&mut s);
-            s
+            let _ = out_tx.send(s);
         });
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -319,30 +321,39 @@ impl UpdateRunner for PythonRunner {
             let _ = tx.send(None);
         });
         let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Some((d, t))) => progress(d, t),
-                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+        let stop = |child: &mut std::process::Child, job: &Option<crate::host::win_job::Job>| {
+            if let Some(j) = job {
+                j.terminate();
             }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
+        };
+        let mut stderr_open = true;
+        loop {
+            if self.cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+                stop(&mut child, &job);
                 return None;
             }
-        }
-        loop {
+            if stderr_open {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Some((d, t))) => progress(d, t),
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => stderr_open = false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if let Ok(Some(_)) = child.try_wait() {
-                break;
+                // Python is done. Whatever it left running (and holding its
+                // pipes) ends with the job, so the readers see the end.
+                job = None;
+                if !stderr_open {
+                    break;
+                }
             }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
-        reader.join().ok()
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        out_rx.recv_timeout(left).ok()
     }
 }
 
@@ -968,6 +979,70 @@ mod tests {
         let out = download(&mut r, "0.3.0", Path::new("D:/d"), &mut |d, t| seen.push((d, t)));
         assert!(matches!(out, UpdateInfo::Failed { ref message, .. } if message.contains("did not finish")));
         assert_eq!(seen, vec![(1, 2), (2, 2)]);
+    }
+
+    /// A stand-in for the bundled python: a batch file with `body`.
+    #[cfg(windows)]
+    fn fake_python(name: &str, body: &str) -> (PathBuf, PythonRunner) {
+        let dir = scratch(name);
+        let py = dir.join("python.bat");
+        std::fs::write(&py, format!("@echo off\r\n{body}")).unwrap();
+        let r = PythonRunner {
+            python: py,
+            env: vec![],
+            cancel: crate::host::Cancel::new(),
+        };
+        (dir, r)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_python_runner_reads_the_answer_and_progress() {
+        let (dir, mut r) = fake_python(
+            "runner-ok",
+            "echo {\"progress\": 1, \"total\": 2} 1>&2\r\necho {\"status\":\"up_to_date\"}\r\n",
+        );
+        let mut seen = vec![];
+        let out = r.run(&check_args("0.3.0"), Duration::from_secs(30), &mut |d, t| {
+            seen.push((d, t))
+        });
+        assert!(out.unwrap().contains("up_to_date"));
+        assert_eq!(seen, [(1, 2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_stops_the_updater() {
+        let (dir, mut r) = fake_python("runner-cancel", "ping -n 60 127.0.0.1 >nul\r\n");
+        let c = r.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            c.cancel();
+        });
+        let start = std::time::Instant::now();
+        assert_eq!(
+            r.run(&check_args("0.3.0"), Duration::from_secs(120), &mut |_, _| {}),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_the_updater_leaves_running_does_not_hold_the_answer() {
+        // A grandchild keeps python's pipes open after python exits: the
+        // job ends it, and the answer comes back without waiting it out.
+        let (dir, mut r) = fake_python(
+            "runner-orphan",
+            "start /b ping -n 60 127.0.0.1\r\necho {\"status\":\"up_to_date\"}\r\n",
+        );
+        let start = std::time::Instant::now();
+        let out = r.run(&check_args("0.3.0"), Duration::from_secs(120), &mut |_, _| {});
+        assert!(out.unwrap().contains("up_to_date"));
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

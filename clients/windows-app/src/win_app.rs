@@ -199,6 +199,8 @@ struct App {
     /// The update flow and the folder of its MSIs and state.
     updates: UpdateFlow,
     installer: system::updates::Installer,
+    /// The running update check or download's Stop (Quit presses it).
+    update_cancel: Option<crate::host::Cancel>,
     /// On-device speech models: what is here, the download's Stop, and
     /// whether their status was read.
     speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
@@ -498,6 +500,7 @@ impl App {
             notes: None,
             notes_loading: false,
             updates: UpdateFlow::new(),
+            update_cancel: None,
             installer,
             speech: Arc::new(Mutex::new(voice::speech_models::SpeechInstall::new())),
             speech_cancel: None,
@@ -1050,15 +1053,22 @@ impl App {
                 let mut s = self.settings();
                 s.update_last_check = Some(unix_ms() / 1000);
                 let _ = self.store.update(s);
+                let cancel = crate::host::Cancel::new();
+                self.update_cancel = Some(cancel.clone());
                 spawn_job(
                     &self.jobs,
                     self.hwnd,
                     move || {
-                        let mut r = system::updates::PythonRunner { python, env: vec![] };
+                        let mut r = system::updates::PythonRunner {
+                            python,
+                            env: vec![],
+                            cancel,
+                        };
                         system::updates::check(&mut r, system::updates::CURRENT)
                     },
                     |info| {
                         with_app(|a| {
+                            a.update_cancel = None;
                             let act = a.updates.checked(info);
                             a.run_update(act);
                         });
@@ -1077,11 +1087,17 @@ impl App {
                 };
                 let dir = self.installer.downloads_dir();
                 let (jobs, target) = (self.jobs.clone(), self.hwnd.0 as isize);
+                let cancel = crate::host::Cancel::new();
+                self.update_cancel = Some(cancel.clone());
                 spawn_job(
                     &self.jobs,
                     self.hwnd,
                     move || {
-                        let mut r = system::updates::PythonRunner { python, env: vec![] };
+                        let mut r = system::updates::PythonRunner {
+                            python,
+                            env: vec![],
+                            cancel,
+                        };
                         let mut last = None;
                         system::updates::download(&mut r, system::updates::CURRENT, &dir, &mut |done, total| {
                             let pct = system::updates::percent(done, total);
@@ -1098,6 +1114,7 @@ impl App {
                     },
                     |info| {
                         with_app(|a| {
+                            a.update_cancel = None;
                             let act = a.updates.downloaded(info);
                             a.run_update(act);
                         });
@@ -1494,6 +1511,15 @@ impl App {
             return;
         }
         self.quitting = true;
+        // Background commands stop with the app (their job objects would
+        // end them at exit anyway).
+        for c in [&self.update_cancel, &self.speech_cancel]
+            .into_iter()
+            .flatten()
+            .chain(self.chatgpt.as_ref().map(|c| &c.0))
+        {
+            c.cancel();
+        }
         self.consent_tx = None;
         self.voice.hush();
         self.handle.send(HostCommand::Disconnect);
