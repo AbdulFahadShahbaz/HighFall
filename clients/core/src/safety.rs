@@ -69,8 +69,9 @@ pub struct UserEvent {
     /// The tag the OS reports for the event (`EVENT_TAG` for agent input).
     pub tag: i64,
     pub t: f64,
-    /// Where the pointer was (screen pixels), when the OS says: the
-    /// Assistive tolerance needs it for motion.
+    /// Where the pointer was, when the OS says: the Assistive tolerance
+    /// needs it for motion. In pixels at 100% scale (points on the Mac;
+    /// the Windows monitor divides physical pixels by the monitor's scale).
     pub at: Option<(f64, f64)>,
 }
 
@@ -81,8 +82,8 @@ pub struct UserEvent {
 /// - `Standard` (default): 3 motion events within 0.25 s, any distance.
 /// - `Sensitive`: 2 motion events within 0.25 s.
 /// - `Assistive`: 3 motion events within 0.5 s that also travel at least
-///   48 pixels in a straight line, so drift in place never stops a task
-///   while a deliberate move does.
+///   48 pixels at 100% scale in a straight line, so drift in place never
+///   stops a task while a deliberate move does.
 ///
 /// Only motion changes: a click, key or scroll interrupts in every
 /// tolerance, and Esc twice always stops everything. Background keeps

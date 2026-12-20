@@ -206,6 +206,15 @@ pub fn mouse(wparam: u32, extra: usize, t: f64) -> Option<UserEvent> {
     })
 }
 
+/// A hook point (per-monitor physical pixels) in pixels at 100% scale, by
+/// the DPI of the monitor it is on: the Assistive tolerance's 48 then
+/// means what the Mac's 48 points do, at 150% or 200% too. A DPI of 0
+/// (unknown) counts as 96.
+pub fn logical_point(x: i32, y: i32, dpi: u32) -> (f64, f64) {
+    let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+    (x as f64 / scale, y as f64 / scale)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +328,28 @@ mod tests {
         assert!(!user(keyboard(WM_KEYUP, 0x10, 0, 0.0)));
         assert!(!user(mouse(WM_LBUTTONUP, 0, 0.0)));
         assert!(!user(mouse(WM_MOUSEMOVE, 0, 0.0)));
+    }
+
+    #[test]
+    fn assistive_travel_is_measured_at_100_percent_scale() {
+        use freefall_client_core::safety::PointerTolerance;
+        // Three moves 30 logical px apart in all: drift at any scale.
+        let travel = |dpi: u32, physical: i32| {
+            let mut a = InputArbiter::with_tolerance(PointerTolerance::Assistive);
+            let mut d = Decision::Ignore;
+            for (i, x) in [0, physical / 2, physical].into_iter().enumerate() {
+                let mut e = mouse(WM_MOUSEMOVE, 0, i as f64 * 0.1).unwrap();
+                e.at = Some(logical_point(x, 0, dpi));
+                d = a.observe(e, true);
+            }
+            d
+        };
+        assert_eq!(travel(96, 60), Decision::Interrupt, "60 px at 100%");
+        assert_eq!(travel(192, 60), Decision::Ignore, "60 physical px at 200% is 30");
+        assert_eq!(travel(144, 60), Decision::Ignore, "60 physical px at 150% is 40");
+        assert_eq!(travel(144, 75), Decision::Interrupt, "75 physical px at 150% is 50");
+        assert_eq!(travel(192, 100), Decision::Interrupt, "100 physical px at 200% is 50");
+        assert_eq!(logical_point(300, -150, 0), (300.0, -150.0), "unknown DPI: as is");
+        assert_eq!(logical_point(300, -150, 144), (200.0, -100.0));
     }
 }

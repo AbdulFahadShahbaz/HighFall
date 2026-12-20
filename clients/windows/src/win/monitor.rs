@@ -9,9 +9,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::safety::UserEvent;
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
@@ -108,15 +110,42 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        // The point lets the Assistive tolerance measure travel.
+        // The point lets the Assistive tolerance measure travel, in pixels
+        // at 100% scale (the hook reports physical pixels).
         let e = hooks::mouse(wparam.0 as u32, m.dwExtraInfo, now()).map(|mut e| {
-            e.at = Some((m.pt.x as f64, m.pt.y as f64));
+            e.at = Some(hooks::logical_point(m.pt.x, m.pt.y, dpi_at(m.pt)));
             e
         });
         forward(e, false);
     }
     // SAFETY: as above.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// The DPI of the monitor under `pt`, on the hook thread. The monitor's
+/// DPI is kept for a moment so a burst of moves costs one MonitorFromPoint
+/// each; it is read again when the pointer changes monitor, and every
+/// couple of seconds (the scale can change in Settings).
+fn dpi_at(pt: POINT) -> u32 {
+    thread_local! {
+        static LAST: std::cell::Cell<(isize, u32, f64)> = const { std::cell::Cell::new((0, 0, f64::NEG_INFINITY)) };
+    }
+    // SAFETY: plain reads with a point by value and locals for the output.
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let t = now();
+        let (last, dpi, at) = LAST.with(|c| c.get());
+        if last == mon.0 as isize && t - at < 2.0 {
+            return dpi;
+        }
+        let (mut x, mut y) = (0u32, 0u32);
+        let dpi = match GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y) {
+            Ok(()) => x,
+            Err(_) => 0,
+        };
+        LAST.with(|c| c.set((mon.0 as isize, dpi, t)));
+        dpi
+    }
 }
 
 pub struct Monitor {
