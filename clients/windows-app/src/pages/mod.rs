@@ -151,6 +151,7 @@ pub(crate) mod win {
         fn command(&mut self, _hwnd: HWND, _id: u16, _code: u16) {}
         fn paint(&mut self, _hwnd: HWND, _hdc: HDC) {}
         fn wheel(&mut self, _hwnd: HWND, _delta: i32) {}
+        fn timer(&mut self, _hwnd: HWND, _id: usize) {}
         /// May the window close (the close box, Esc)?
         fn closing(&mut self, _hwnd: HWND) -> bool {
             true
@@ -293,6 +294,12 @@ pub(crate) mod win {
                     }
                     LRESULT(0)
                 }
+                WM_TIMER => {
+                    if let Ok(mut p) = (*slot).try_borrow_mut() {
+                        p.timer(hwnd, wp.0);
+                    }
+                    LRESULT(0)
+                }
                 WM_CTLCOLORSTATIC => {
                     let hdc = HDC(wp.0 as *mut _);
                     SetBkColor(hdc, COLORREF(GetSysColor(COLOR_WINDOW)));
@@ -348,6 +355,18 @@ pub(crate) mod win {
     }
 
     impl Form {
+        /// A form at `scale` (DPI / 96).
+        pub fn at(scale: f32) -> Form {
+            Form {
+                scale,
+                dpi: (scale * 96.0).round() as u32,
+            }
+        }
+
+        pub fn scale(&self) -> f32 {
+            self.scale
+        }
+
         pub fn px(&self, v: i32) -> i32 {
             (v as f32 * self.scale).round() as i32
         }
@@ -481,7 +500,7 @@ pub(crate) mod win {
             let t = wide(l);
             send(hwnd, CB_ADDSTRING, 0, t.as_ptr() as isize);
         }
-        send(hwnd, CB_SETCURSEL, selected.map_or(usize::MAX, |i| i), 0);
+        send(hwnd, CB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
     }
 
     pub fn combo_selected(hwnd: HWND) -> Option<usize> {

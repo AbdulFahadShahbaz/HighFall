@@ -314,6 +314,9 @@ pub fn list_rows(visible: &[&HistoryTask], now_ms: u64, offset_min: i32) -> Vec<
     rows
 }
 
+/// Puts text on the clipboard.
+pub type CopyText = Box<dyn Fn(&str) -> Result<(), String>>;
+
 /// What History needs from the app.
 pub struct HistoryCallbacks {
     /// The tasks now (read again on Refresh and after a replay).
@@ -321,7 +324,7 @@ pub struct HistoryCallbacks {
     /// Replay in Dry-run: switch to Dry-run and send [`replay_command`].
     pub replay: Box<dyn Fn(HostCommand)>,
     /// Copy text to the clipboard (P3 `copy_text`).
-    pub copy: Box<dyn Fn(&str) -> Result<(), String>>,
+    pub copy: CopyText,
     /// Minutes east of UTC, for Today and Yesterday.
     pub utc_offset_min: i32,
     pub now_ms: Box<dyn Fn() -> u64>,
@@ -670,13 +673,13 @@ mod tests {
     fn days_and_times_follow_the_local_clock() {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(local_day(NOW, 0)), (2026, 12, 20));
-        assert_eq!(day_name(NOW - 3600_000, NOW, 0), "Today");
+        assert_eq!(day_name(NOW - 3_600_000, NOW, 0), "Today");
         assert_eq!(day_name(NOW - DAY, NOW, 0), "Yesterday");
         assert_eq!(day_name(NOW - 3 * DAY, NOW, 0), "17 Dec");
         assert_eq!(time_of_day(NOW, 0), "12:00");
         assert_eq!(time_of_day(NOW, 330), "17:30");
         // 23:30 UTC yesterday is today at UTC+1.
-        let late = NOW - 12 * 3600_000 - 30 * 60_000;
+        let late = NOW - 12 * 3_600_000 - 30 * 60_000;
         assert_eq!(day_name(late, NOW, 0), "Yesterday");
         assert_eq!(day_name(late, NOW, 60), "Today");
     }

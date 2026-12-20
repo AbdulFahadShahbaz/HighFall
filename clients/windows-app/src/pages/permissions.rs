@@ -198,6 +198,17 @@ pub fn mic_from_consent(machine: Option<&str>, user: Option<&str>, desktop_apps:
     MicAccess::Unknown
 }
 
+/// The permissions page as a modal window (Settings > Privacy): each row
+/// with its state and button, read again after a button.
+#[cfg(windows)]
+pub fn show_permissions(
+    parent: Option<windows::Win32::Foundation::HWND>,
+    host: &dyn super::PagesHost,
+    see_freefall: bool,
+) {
+    win::show(parent, host.permission_status(), see_freefall)
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -260,6 +271,77 @@ mod win {
         }
         let _ = CONSENT;
         MicAccess::Unknown
+    }
+
+    use super::super::win::{self as w, Page};
+    use windows::Win32::Foundation::HWND;
+
+    const ID_ROW: u16 = 40;
+    const ID_DONE: u16 = 1;
+    const ID_CLOSE: u16 = 2;
+
+    struct PermissionsPage {
+        status: PermissionStatus,
+    }
+
+    impl Page for PermissionsPage {
+        fn command(&mut self, hwnd: HWND, id: u16, _code: u16) {
+            match id {
+                ID_DONE | ID_CLOSE => w::close(hwnd),
+                n if n >= ID_ROW => {
+                    let rows = self.status.rows();
+                    let Some((_, action)) = rows.get((n - ID_ROW) as usize).and_then(|r| r.button) else {
+                        return;
+                    };
+                    let msg = match action {
+                        RowAction::OpenMicSettings => open_uri(MIC_SETTINGS_URI).err(),
+                        RowAction::AllowBorderless => {
+                            Some("Windows asks for this the first time Freefall shares the screen.".to_string())
+                        }
+                        RowAction::None => None,
+                    };
+                    if let Some(m) = msg {
+                        w::set_text(w::item(hwnd, ID_ROW + 10), &m);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn show(parent: Option<HWND>, status: PermissionStatus, see: bool) {
+        let rows = status.rows();
+        let page = PermissionsPage { status };
+        let _ = w::run_modal(parent, "Permissions", 520, 400, see, Box::new(page), &mut |hwnd, f| {
+            let mut y = 16;
+            for (i, r) in rows.iter().enumerate() {
+                let mark = match r.focus {
+                    PermissionFocus::Done => "\u{2713} ",
+                    PermissionFocus::Current => "\u{25B6} ",
+                    PermissionFocus::Waiting => "",
+                };
+                f.label(hwnd, &format!("{mark}{}", r.title), 16, y, 480, 20, 0, true);
+                y += 22;
+                f.label(hwnd, &r.text, 16, y, 480, 52, 0, false);
+                y += 56;
+                if let Some((label, _)) = r.button {
+                    f.button(
+                        hwnd,
+                        label,
+                        16,
+                        y,
+                        220,
+                        28,
+                        ID_ROW + i as u16,
+                        r.focus == PermissionFocus::Current,
+                    );
+                    y += 34;
+                }
+                y += 6;
+            }
+            f.label(hwnd, "", 16, y, 480, 34, ID_ROW + 10, false);
+            f.button(hwnd, "Done", 396, 400 - 44, 100, 30, ID_DONE, false);
+        });
     }
 
     fn borderless_capture() -> Option<bool> {

@@ -155,14 +155,13 @@ pub fn switch_scope(s: &AppSettings, answer: DisclosureAnswer) -> AppSettings {
     new
 }
 
+/// Shows the disclosure for these recipients and returns the answer.
+pub type ShowDisclosure = Box<dyn FnMut(&[String]) -> DisclosureAnswer>;
+
 /// A `core::consent::Gate` question answered by the disclosure window:
 /// `show` gets the recipients and returns the answer. Only "I understand"
 /// is a yes; `last` keeps the answer so the caller can switch the scope.
-pub fn gate_ask(
-    recipients: Vec<String>,
-    mut show: Box<dyn FnMut(&[String]) -> DisclosureAnswer>,
-    last: Rc<Cell<Option<DisclosureAnswer>>>,
-) -> Ask {
+pub fn gate_ask(recipients: Vec<String>, mut show: ShowDisclosure, last: Rc<Cell<Option<DisclosureAnswer>>>) -> Ask {
     Box::new(move |_question: &str| {
         let answer = show(&recipients);
         last.set(Some(answer));

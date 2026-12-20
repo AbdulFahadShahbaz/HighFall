@@ -252,6 +252,7 @@ use Effect as E;
 use Kind as K;
 use SettingsChange::{Nothing, Reconnect, Restart};
 
+#[allow(clippy::too_many_arguments)]
 const fn b(
     id: u16,
     pane: Pane,
@@ -1268,6 +1269,176 @@ pub fn default_shortcuts(has_ime: bool) -> (Chord, Chord) {
     (talk, open)
 }
 
+// --- Layout ------------------------------------------------------------
+
+/// What a placed piece of a pane is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// A section heading (bold).
+    Section(&'static str),
+    /// The label left of a control (binding id).
+    Label(u16),
+    /// The control itself; its window id is the binding id.
+    Control(u16),
+    /// A second control of the same row; its window id is `extra_id(id, n)`.
+    Extra(u16, u16),
+    /// The help line under a control (binding id).
+    Help(u16),
+}
+
+/// A piece with its rectangle in DIPs, relative to the pane's origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub piece: Piece,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// The window id of a row's `n`th extra control.
+pub const fn extra_id(id: u16, n: u16) -> u16 {
+    id + n * 0x1000
+}
+
+/// The binding an extra control's id belongs to.
+pub fn extra_owner(id: u16) -> Option<(u16, u16)> {
+    (1..=3u16).find_map(|n| {
+        let base = id.checked_sub(n * 0x1000)?;
+        binding(base).map(|_| (base, n))
+    })
+}
+
+pub const LABEL_W: i32 = 170;
+const GAP: i32 = 6;
+const ROW_H: i32 = 24;
+const LINE_H: i32 = 15;
+/// Average Segoe UI 9 pt character width in DIPs, for wrapping help text.
+const CHAR_W: f64 = 5.6;
+
+fn help_height(text: &str, width: i32) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let per_line = ((width as f64) / CHAR_W).floor().max(10.0) as usize;
+    let mut lines = 0;
+    for para in text.split('\n') {
+        lines += para.chars().count().div_ceil(per_line).max(1);
+    }
+    lines as i32 * LINE_H
+}
+
+/// Places every control of `pane` in a column `width` DIPs wide; returns
+/// the pieces and the height they need.
+pub fn layout(pane: Pane, width: i32) -> (Vec<Placed>, i32) {
+    let mut out = Vec::new();
+    let mut y = 0;
+    let mut section = "";
+    let field_x = LABEL_W + GAP;
+    let field_w = width - field_x;
+    let put = |out: &mut Vec<Placed>, piece, x, y, w, h| out.push(Placed { piece, x, y, w, h });
+    for b in pane_bindings(pane) {
+        if b.section != section {
+            if !section.is_empty() {
+                y += 10;
+            }
+            section = b.section;
+            put(&mut out, Piece::Section(section), 0, y, width, 20);
+            y += 24;
+        }
+        let mut help_x = 0;
+        match b.kind {
+            Kind::Toggle => {
+                put(&mut out, Piece::Control(b.id), 0, y, width, 22);
+                help_x = 18;
+                y += 22;
+            }
+            Kind::Fixed(_) | Kind::List(_) | Kind::Text | Kind::Shortcut | Kind::Info => {
+                put(&mut out, Piece::Label(b.id), 0, y + 3, LABEL_W, 18);
+                let w = if b.kind == Kind::Info {
+                    field_w
+                } else {
+                    field_w.min(300)
+                };
+                put(&mut out, Piece::Control(b.id), field_x, y, w, ROW_H);
+                y += ROW_H;
+            }
+            Kind::Button(Action::LoginItem) => {
+                put(&mut out, Piece::Control(b.id), 0, y, width, 22);
+                y += 22;
+            }
+            Kind::Button(Action::PickApp) | Kind::Button(Action::Retry) => {
+                // label | current value | button
+                put(&mut out, Piece::Label(b.id), 0, y + 3, LABEL_W, 18);
+                put(&mut out, Piece::Extra(b.id, 1), field_x, y + 3, field_w - 110, 18);
+                put(&mut out, Piece::Control(b.id), width - 100, y - 2, 100, 28);
+                y += ROW_H;
+            }
+            Kind::Button(Action::SaveKey) => {
+                put(&mut out, Piece::Extra(b.id, 1), field_x, y, field_w - 110, ROW_H);
+                put(&mut out, Piece::Control(b.id), width - 100, y - 2, 100, 28);
+                y += ROW_H + 4;
+            }
+            Kind::Button(Action::AddNote) => {
+                put(&mut out, Piece::Extra(b.id, 1), 0, y, LABEL_W, ROW_H);
+                put(&mut out, Piece::Extra(b.id, 2), field_x, y, field_w - 110, ROW_H);
+                put(&mut out, Piece::Control(b.id), width - 100, y - 2, 100, 28);
+                y += ROW_H + 4;
+            }
+            Kind::Button(Action::RemoveNote) => {
+                put(&mut out, Piece::Extra(b.id, 1), 0, y, width, 64);
+                y += 70;
+                put(&mut out, Piece::Control(b.id), 0, y, 200, 28);
+                y += 28;
+            }
+            Kind::Button(_) => {
+                put(&mut out, Piece::Control(b.id), 0, y, 220, 28);
+                y += 28;
+            }
+        }
+        let help = if b.kind == Kind::Info { "" } else { b.help };
+        let hh = help_height(help, width - help_x);
+        if hh > 0 {
+            put(&mut out, Piece::Help(b.id), help_x, y + 2, width - help_x, hh);
+            y += hh + 2;
+        }
+        y += 8;
+    }
+    (out, y)
+}
+
+/// The tallest pane: the window's height.
+pub fn tallest(width: i32) -> i32 {
+    Pane::ALL.iter().map(|p| layout(*p, width).1).max().unwrap_or(0)
+}
+
+/// A status line for the connection (Models > Brain).
+pub fn status_text(s: &crate::contracts::ConnStatus) -> String {
+    use crate::contracts::ConnStatus::*;
+    match s {
+        Off => "Not connected".into(),
+        Connecting => "Connecting".into(),
+        Ready => "Connected".into(),
+        Unreachable(why) if why.is_empty() => "Not reachable".into(),
+        Unreachable(why) => format!("Not reachable: {why}"),
+    }
+}
+
+/// The longest note for one app (the brain refuses longer).
+pub const NOTE_MAX: usize = 200;
+
+/// A note as it is sent: one line, trimmed, at most [`NOTE_MAX`] chars.
+pub fn clean_note(text: &str) -> Result<String, String> {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        return Err("Write the note first.".into());
+    }
+    if one.chars().count() > NOTE_MAX {
+        return Err(format!("A note is one line of at most {NOTE_MAX} characters."));
+    }
+    Ok(one)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1468,12 +1639,8 @@ mod tests {
         assert_eq!(style_color(&back, "text"), "yellow");
         assert_eq!(read(&d, "overlayStyle.size"), Value::from("normal"));
         for (name, _) in COLORS {
-            assert!(TEXT_COLORS.iter().any(|(j, _)| choice_value(j) == Value::from(*name)));
-            assert!(
-                BACKGROUND_COLORS
-                    .iter()
-                    .any(|(j, _)| choice_value(j) == Value::from(*name))
-            );
+            assert!(TEXT_COLORS.iter().any(|(j, _)| choice_value(j) == *name));
+            assert!(BACKGROUND_COLORS.iter().any(|(j, _)| choice_value(j) == *name));
         }
     }
 
@@ -1512,5 +1679,46 @@ mod tests {
         let a = apply(&d, stop, serde_json::to_value(parse_chord("Ctrl+Alt+Q")).unwrap()).unwrap();
         assert_eq!(a.settings.companion.stop, parse_chord("Ctrl+Alt+Q"));
         assert_eq!(a.effect, Effect::Shortcuts);
+    }
+    #[test]
+    fn every_control_is_placed_once_without_overlap() {
+        let width = 520;
+        for p in Pane::ALL {
+            let (pieces, h) = layout(p, width);
+            for b in pane_bindings(p) {
+                let n = pieces.iter().filter(|x| x.piece == Piece::Control(b.id)).count();
+                assert_eq!(n, 1, "{:#x}", b.id);
+            }
+            for (i, a) in pieces.iter().enumerate() {
+                assert!(a.x >= 0 && a.x + a.w <= width, "{a:?}");
+                assert!(a.y + a.h <= h, "{a:?}");
+                for b in &pieces[i + 1..] {
+                    let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+                    assert!(apart, "{a:?} overlaps {b:?}");
+                }
+            }
+        }
+        assert!(tallest(width) < 900, "{}", tallest(width));
+        for b in BINDINGS {
+            for n in 1..=2 {
+                assert_eq!(extra_owner(extra_id(b.id, n)), Some((b.id, n)));
+                assert!(binding(extra_id(b.id, n)).is_none());
+            }
+        }
+        assert_eq!(extra_owner(0x1001), None);
+    }
+
+    #[test]
+    fn notes_and_status_lines() {
+        assert_eq!(clean_note("  sign as\n Sam  ").unwrap(), "sign as Sam");
+        assert!(clean_note("   ").is_err());
+        assert!(clean_note(&"x".repeat(201)).is_err());
+        assert!(clean_note(&"x".repeat(200)).is_ok());
+        use crate::contracts::ConnStatus;
+        assert_eq!(status_text(&ConnStatus::Ready), "Connected");
+        assert_eq!(
+            status_text(&ConnStatus::Unreachable("no brain".into())),
+            "Not reachable: no brain"
+        );
     }
 }

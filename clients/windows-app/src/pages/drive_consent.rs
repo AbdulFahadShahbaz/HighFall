@@ -173,9 +173,11 @@ mod tests {
 
     #[test]
     fn turning_drive_off_withdraws_at_once_and_leaves_drive() {
-        let mut s = AppSettings::default();
-        s.drive_consent = true;
-        s.mode = Mode::Drive;
+        let mut s = AppSettings {
+            drive_consent: true,
+            mode: Mode::Drive,
+            ..Default::default()
+        };
         let (n, cmds, change) = set_drive_allowed(&s, false, &mut || panic!("no dialog to revoke"));
         assert!(!n.drive_consent);
         assert_eq!(n.mode, Mode::Background);
