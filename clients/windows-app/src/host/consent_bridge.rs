@@ -132,6 +132,54 @@ pub fn check(
     Gate::new(path, false, ask).check(&who, &mut |_| {})
 }
 
+/// The Live model the app asks for (Mac `LiveProviders.forApp`): the
+/// user's choice when it is a Live model the app knows, else the brain's
+/// default. Always sent explicitly, so the company disclosed is the one
+/// that receives the screen and the voice.
+pub const LIVE_DEFAULT: &str = "gemini-live:gemini-live-1";
+const LIVE_VENDORS: &[&str] = &[
+    "gemini-live",
+    "gemini",
+    "gemini-duplex",
+    "openai-realtime",
+    "realtime",
+    "openai",
+];
+
+pub fn live_provider(setting: &str) -> String {
+    let s = setting.trim();
+    let vendor = s.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if !s.is_empty() && LIVE_VENDORS.contains(&vendor.as_str()) {
+        s.to_string()
+    } else {
+        LIVE_DEFAULT.to_string()
+    }
+}
+
+/// Everyone who receives data while Live is on: the session's recipients
+/// plus the Live model's company (Mac `recipients(includeLive: true)`).
+pub fn live_recipients(session: &[String], live_spec: &str) -> Vec<String> {
+    let mut who = session.to_vec();
+    if let Some(c) = disclosure::recipient(live_spec, &disclosure::env_base_url)
+        && !who.contains(&c)
+    {
+        who.push(c);
+    }
+    who
+}
+
+/// What Live shares, shown with the question.
+pub const LIVE_SHARING: &str = "Live streams your screen and your microphone to the Live model while it is on. \
+                                Turn Live off, or press Esc twice, to stop.";
+
+/// Ok when every name in `who` was accepted before (the same consent file
+/// as the session's) or the user accepts now (`ask`, the disclosure); the
+/// error says why Live stays off. Nothing streams before this is Ok.
+pub fn check_recipients(path: Option<PathBuf>, who: &[String], mut ask: Box<dyn FnMut() -> bool>) -> Result<(), String> {
+    let ask = Box::new(move |_question: &str| Some(if ask() { "y" } else { "n" }.to_string()));
+    Gate::new(path, false, ask).check(who, &mut |_| {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +227,40 @@ mod tests {
         assert_eq!(asks.load(Ordering::SeqCst), 2, "a new recipient asks again");
         check(Some(path.clone()), &other, url, &screen, yes).unwrap();
         assert_eq!(asks.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_names_its_company_and_asks_when_it_is_new() {
+        assert_eq!(live_provider(""), LIVE_DEFAULT);
+        assert_eq!(live_provider("  openai-realtime:gpt-realtime "), "openai-realtime:gpt-realtime");
+        assert_eq!(live_provider("ollama:llava"), LIVE_DEFAULT, "not a Live model");
+        let session = vec!["OpenAI".to_string()];
+        assert_eq!(live_recipients(&session, LIVE_DEFAULT), ["OpenAI", "Google"]);
+        assert_eq!(live_recipients(&session, "openai-realtime"), ["OpenAI"]);
+
+        let dir = scratch("live-consent");
+        let path = dir.join("client-consent.json");
+        let asks = Arc::new(AtomicU32::new(0));
+        let counter = |yes: bool| {
+            let a = asks.clone();
+            Box::new(move || {
+                a.fetch_add(1, Ordering::SeqCst);
+                yes
+            }) as Box<dyn FnMut() -> bool>
+        };
+        // The session's recipients were accepted before.
+        check_recipients(Some(path.clone()), &session, counter(true)).unwrap();
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        // Live with OpenAI Realtime adds no one: no question.
+        check_recipients(Some(path.clone()), &live_recipients(&session, "openai-realtime"), counter(true)).unwrap();
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        // Gemini Live adds Google: asked; a no keeps Live off.
+        let who = live_recipients(&session, LIVE_DEFAULT);
+        assert!(check_recipients(Some(path.clone()), &who, counter(false)).is_err());
+        check_recipients(Some(path.clone()), &who, counter(true)).unwrap();
+        check_recipients(Some(path.clone()), &who, counter(true)).unwrap();
+        assert_eq!(asks.load(Ordering::SeqCst), 3, "accepted once, then not asked again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

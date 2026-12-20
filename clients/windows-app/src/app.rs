@@ -199,6 +199,10 @@ pub enum Do {
     Retry,
     /// Push to talk: open (true) or close (false) the microphone.
     Talk(bool),
+    /// Live on (the voice-kept-local refusal, then the Live model's
+    /// company must be accepted, then the microphone and live.start) or
+    /// off (the microphone closes, live.stop).
+    Live(bool),
     /// Esc: stop speaking and clear every drawing (the brain hears
     /// `cleared` by the user; protocol x-draw.user).
     Hush,
@@ -236,17 +240,10 @@ pub fn on_command(a: CommandAction, s: &AppSettings) -> Vec<Do> {
         A::MicToggled => vec![],
         A::SetMode(m) => set_mode(s, m),
         A::DriveLocked => vec![Do::OpenSettings(Pane::Safety)],
-        A::SetLive(on) => {
-            if on {
-                let p = s.live_provider.trim();
-                vec![Do::Host(HostCommand::LiveStart {
-                    provider: (!p.is_empty()).then(|| p.to_string()),
-                    speak: s.voice_on,
-                })]
-            } else {
-                vec![Do::Host(HostCommand::LiveStop)]
-            }
-        }
+        // Live goes through the voice package (the microphone, the
+        // voice-kept-local refusal) after the consent check, never
+        // straight to the host.
+        A::SetLive(on) => vec![Do::Live(on)],
         A::CopyAnswer(t) => vec![Do::Copy(t)],
         A::InsertAnswer(t) => vec![Do::Host(HostCommand::InsertAnswer(t))],
         A::CopyReport => vec![Do::CopyReport],
@@ -342,6 +339,29 @@ pub fn recent_items(b: &TaskBook, now_unix_ms: u64) -> Vec<RecentItem> {
             duration_ms: r.ended_ms.unwrap_or(now_unix_ms).saturating_sub(r.started_ms),
         })
         .collect()
+}
+
+/// How often a lost session may ask the brain manager whether the app's
+/// brain still runs (it starts a dead one again).
+pub const REVIVE_EVERY_MS: u64 = 5_000;
+
+/// Whether a session that became unreachable should have the app's brain
+/// checked (and started again when it died; Mac `recover` runs
+/// `ensureBrain` on every reconnect): only a brain this app started
+/// (`owner_token`), with Start the brain automatically on, at most every
+/// [`REVIVE_EVERY_MS`].
+pub fn should_revive(s: &AppSettings, conn: Option<&(String, Option<String>)>, now_ms: u64, last_ms: u64) -> bool {
+    s.onboarded
+        && s.auto_start_brain
+        && conn.is_some_and(|c| c.1.is_some())
+        && now_ms.saturating_sub(last_ms) >= REVIVE_EVERY_MS
+}
+
+/// After a revive check: a new session is opened only when the brain moved
+/// (a new URL or owner token: it was started again). The same brain means
+/// it is alive, and the worker's own backoff keeps retrying.
+pub fn revive_needs_connect(conn: Option<&(String, Option<String>)>, url: &str, token: &Option<String>) -> bool {
+    conn.is_none_or(|(u, t)| u != url || t != token)
 }
 
 /// A ticket and what starting the brain gave: the URL, the owner token
@@ -588,17 +608,9 @@ mod tests {
             &on_command(CommandAction::Stop, &s)[..],
             [Do::Host(HostCommand::Stop), Do::UserStopped]
         ));
-        assert!(matches!(
-            &on_command(CommandAction::SetLive(true), &s)[..],
-            [Do::Host(HostCommand::LiveStart {
-                provider: None,
-                speak: false
-            })]
-        ));
-        assert!(matches!(
-            &on_command(CommandAction::SetLive(false), &s)[..],
-            [Do::Host(HostCommand::LiveStop)]
-        ));
+        // Live never bypasses the voice package (microphone, consent).
+        assert_eq!(on_command(CommandAction::SetLive(true), &s), vec![Do::Live(true)]);
+        assert_eq!(on_command(CommandAction::SetLive(false), &s), vec![Do::Live(false)]);
         assert_eq!(on_command(CommandAction::Quit, &s), vec![Do::Quit]);
         assert_eq!(
             on_command(CommandAction::DriveLocked, &s),
@@ -692,6 +704,65 @@ mod tests {
             self.0.lock().unwrap().push(launch.args);
             Ok(Box::new(FakeChild))
         }
+    }
+
+    #[test]
+    fn a_crashed_brain_is_started_again_and_the_session_follows() {
+        let mut s = settings();
+        s.onboarded = true;
+        s.auto_start_brain = true;
+        let ours = ("ws://127.0.0.1:8765/v1/session".to_string(), Some("tok".to_string()));
+        assert!(should_revive(&s, Some(&ours), 10_000, 0));
+        assert!(!should_revive(&s, Some(&ours), 10_000, 9_000), "not more than every 5 s");
+        let theirs = (ours.0.clone(), None);
+        assert!(!should_revive(&s, Some(&theirs), 10_000, 0), "a brain the user started");
+        assert!(!should_revive(&s, None, 10_000, 0));
+        s.auto_start_brain = false;
+        assert!(!should_revive(&s, Some(&ours), 10_000, 0));
+        assert!(!revive_needs_connect(Some(&ours), &ours.0, &ours.1), "alive: keep the backoff");
+        assert!(revive_needs_connect(Some(&ours), &ours.0, &Some("new".into())));
+
+        // The manager starts a dead child again, with a new owner token.
+        struct Dead;
+        impl BrainChild for Dead {
+            fn alive(&mut self) -> bool {
+                false
+            }
+            fn notes(&self) -> Vec<String> {
+                vec![]
+            }
+            fn stop(&mut self) {}
+        }
+        struct DeadLauncher(Arc<Mutex<u32>>);
+        impl BrainLauncher for DeadLauncher {
+            fn python(&self, _exe: &Path) -> Option<PathBuf> {
+                Some(PathBuf::from("python.exe"))
+            }
+            fn place(&self, asked: SocketAddr) -> Result<Place, String> {
+                Ok(Place::Start {
+                    addr: asked,
+                    moved: None,
+                })
+            }
+            fn start(&mut self, _launch: Launch) -> Result<Box<dyn BrainChild>, String> {
+                *self.0.lock().unwrap() += 1;
+                Ok(Box::new(Dead))
+            }
+        }
+        let starts = Arc::new(Mutex::new(0));
+        let vault: Arc<dyn SecretStore> = Arc::new(MemVault::new());
+        let mut m = BrainManager::with_launcher(
+            PathBuf::from("app.exe"),
+            vault,
+            std::env::temp_dir(),
+            Box::new(DeadLauncher(starts.clone())),
+        );
+        let spec = brain_spec(&s);
+        let (url, first, _) = m.ensure(&spec).unwrap();
+        let (_, second, _) = m.ensure(&spec).unwrap();
+        assert_eq!(*starts.lock().unwrap(), 2, "the dead brain was started again");
+        assert_ne!(first, second);
+        assert!(revive_needs_connect(Some(&(url.clone(), first)), &url, &second));
     }
 
     #[test]

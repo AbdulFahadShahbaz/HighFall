@@ -58,8 +58,10 @@ pub fn plain_reason(err: &str) -> String {
     if lower.starts_with("cannot reach the brain")
         && (lower.contains("refused") || lower.contains("10061") || lower.contains("os error 111"))
     {
-        return "The brain is not running (connection refused). Freefall tries again by itself; \
-                if it keeps failing, turn on Start the brain automatically in Settings."
+        // Said for the app's own brain (which the app starts again) and for
+        // one the user started (Start the brain automatically off) alike.
+        return "The brain is not running (connection refused). Freefall starts its own brain again and \
+                reconnects by itself; a brain you started yourself must be running. Click Retry to try now."
             .into();
     }
     if lower.starts_with("cannot reach the brain") {

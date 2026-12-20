@@ -152,6 +152,9 @@ struct App {
     slow_ticks: u64,
     /// The tray menu is open (it holds the tray).
     menu_open: bool,
+    /// The brain check a lost session asked for (its ticket), and when.
+    revive: Option<u64>,
+    revive_at: u64,
 }
 
 thread_local! {
@@ -410,6 +413,8 @@ impl App {
             quitting: false,
             slow_ticks: 0,
             menu_open: false,
+            revive: None,
+            revive_at: 0,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -441,11 +446,30 @@ impl App {
         self.connect();
     }
 
+    /// The session is lost: is the app's brain still running? The brain
+    /// thread starts a dead one again; its answer reopens the session only
+    /// when the brain moved (see [`app::revive_needs_connect`]).
+    fn revive_brain(&mut self) {
+        let s = self.settings();
+        let now = now();
+        if !app::should_revive(&s, self.conn.as_ref(), now, self.revive_at) {
+            return;
+        }
+        self.revive_at = now;
+        if let Some(b) = self.brain.as_mut() {
+            self.revive = Some(b.ensure(app::brain_spec(&s)));
+        }
+    }
+
     fn on_brain(&mut self, (ticket, r): BrainAnswer) {
         if self.brain.as_ref().is_some_and(|b| b.latest() != ticket) {
             return; // an older start: a newer one is on its way
         }
+        let revive = self.revive.take() == Some(ticket);
         match r {
+            Ok((url, token, _)) if revive && !app::revive_needs_connect(self.conn.as_ref(), &url, &token) => {
+                // Alive: the session's own retries carry on.
+            }
             Ok((url, token, notes)) => {
                 for n in notes {
                     self.notice(&n);
@@ -624,6 +648,7 @@ impl App {
                 Err(why) => self.notice(&why),
             },
             HostEvent::Status(ConnStatus::Off) => self.session = None,
+            HostEvent::Status(ConnStatus::Unreachable(_)) => self.revive_brain(),
             _ => {}
         }
         // The voice package speaks `say` itself and plays voice_out.
@@ -794,6 +819,12 @@ impl App {
                     }
                 }
                 Do::StopSpeech => self.voice.hush(),
+                Do::Live(false) => {
+                    self.voice.stop_live();
+                    self.refresh();
+                }
+                // The consent question is a modal: with the state released.
+                Do::Live(true) => self.later.push_back(Later::Do(Do::Live(true))),
                 Do::ToggleBox => self.toggle_box(),
                 Do::UserStopped => self.model.user_stopped(now()),
                 Do::AcceptOffer => {
@@ -902,11 +933,16 @@ impl App {
 
     /// The tray and the box show the model.
     fn refresh(&mut self) {
-        let recipients: Vec<String> = self
+        let mut recipients: Vec<String> = self
             .session
             .as_ref()
             .map(|i| recipients_for(i, self.conn.as_ref().map(|c| c.0.as_str())).0)
             .unwrap_or_default();
+        // While Live is on, its model's company receives data too.
+        if self.model.live {
+            let spec = crate::host::consent_bridge::live_provider(&self.settings().live_provider);
+            recipients = crate::host::consent_bridge::live_recipients(&recipients, &spec);
+        }
         let tip = self.model.tooltip(&recipients);
         if let Some(t) = self.tray.as_mut() {
             t.update(self.model.tray_state(), &tip);
@@ -914,6 +950,7 @@ impl App {
         if let Some(b) = self.cbox.as_mut()
             && b.is_visible()
         {
+            b.set_recipients(recipients);
             b.refresh(&self.model);
         }
     }
@@ -1140,6 +1177,7 @@ fn run_later(l: Later) {
                 with_app(|a| a.save(n, SettingsChange::Reconnect, PageEffect::None));
             }
         }
+        Later::Do(Do::Live(true)) => live_on(hwnd),
         Later::Do(Do::AskDrive) => {
             let Some(s) = with_app(|a| a.settings()) else { return };
             let target = Some(s.private_app.clone()).filter(|p| !p.is_empty());
@@ -1188,6 +1226,67 @@ fn ask_consent(hwnd: Option<HWND>, q: ConsentQuestion) {
         with_app(|a| a.save(n, SettingsChange::Reconnect, PageEffect::None));
         if needs_app {
             run_later(Later::Do(Do::PickApp));
+        }
+    }
+}
+
+/// Live on, in the Mac's order (AppState.setLive): refused while the voice
+/// stays on this computer; the Live model's company must be in what the
+/// user accepted (asked now if it is new); only then the microphone opens
+/// and live.start goes out, with the provider named explicitly.
+fn live_on(hwnd: Option<HWND>) {
+    use crate::host::consent_bridge;
+    let Some((s, info, url, path)) = with_app(|a| {
+        (
+            a.settings(),
+            a.session.clone(),
+            a.conn.as_ref().map(|c| c.0.clone()),
+            a.paths.consent.clone(),
+        )
+    }) else {
+        return;
+    };
+    let provider = consent_bridge::live_provider(&s.live_provider);
+    let kept_local = voice::speech_models::voice_kept_local(&s) || info.as_ref().is_some_and(|i| i.voice_local);
+    let start = move |a: &mut App| {
+        if let Err(e) = a.voice.start_live(&provider, s.voice_on, kept_local) {
+            a.notice(&e);
+        }
+        a.refresh();
+    };
+    if kept_local {
+        with_app(start); // refused, with the reason, before any consent
+        return;
+    }
+    let session = info
+        .as_ref()
+        .map(|i| recipients_for(i, url.as_deref()).0)
+        .unwrap_or_default();
+    let who = consent_bridge::live_recipients(&session, &consent_bridge::live_provider(&s.live_provider));
+    let view = pages::disclosure::view(
+        &who,
+        consent_bridge::LIVE_SHARING,
+        &s.capture_mode,
+        &s.private_app,
+        false,
+        s.disclosure_recipients.as_deref(),
+    );
+    let see = s.see_freefall;
+    let may = pages::disclosure::may_accept(&s.capture_mode, &s.private_app);
+    let ask = Box::new(move || pages::ask_disclosure(hwnd, &view, see) == DisclosureAnswer::Understand && may);
+    match consent_bridge::check_recipients(Some(path), &who, ask) {
+        Ok(()) => {
+            with_app(|a| {
+                let n = pages::disclosure::accept_into(&a.settings(), &who);
+                let _ = a.store.update(n);
+                start(a);
+            });
+        }
+        Err(e) => {
+            with_app(|a| {
+                a.notice(&format!("Live stays off: {}", crate::host::plain_reason(&e)));
+                a.refresh();
+            });
         }
     }
 }
