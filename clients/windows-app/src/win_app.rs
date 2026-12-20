@@ -194,6 +194,33 @@ struct App {
     /// The update flow and the folder of its MSIs and state.
     updates: UpdateFlow,
     installer: system::updates::Installer,
+    /// On-device speech models: what is here, the download's Stop, and
+    /// whether their status was read.
+    speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
+    speech_cancel: Option<crate::host::Cancel>,
+    speech_checked: bool,
+}
+
+/// How long `speech-model status|remove` may take.
+const SPEECH_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The brain's CLI for the speech-model commands; its Cancel is the one
+/// the commands check.
+struct BrainCli {
+    python: std::path::PathBuf,
+    cancel: crate::host::Cancel,
+}
+
+impl voice::speech_models::CliRunner for BrainCli {
+    fn run(
+        &self,
+        args: &[String],
+        _cancel: &std::sync::atomic::AtomicBool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<i32, String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::host::brain_cli(&self.python, &args, &[], &self.cancel, on_line)
+    }
 }
 
 thread_local! {
@@ -461,6 +488,9 @@ impl App {
             notes_loading: false,
             updates: UpdateFlow::new(),
             installer,
+            speech: Arc::new(Mutex::new(voice::speech_models::SpeechInstall::new())),
+            speech_cancel: None,
+            speech_checked: false,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -1073,6 +1103,142 @@ impl App {
         }
     }
 
+    // ---- on-device speech models (F13): status, download, remove, all
+    // through the brain's CLI on job threads.
+
+    /// Reads which speech models are here, once (when the Voice pane
+    /// first lists them).
+    fn refresh_speech(&mut self) {
+        if self.speech_checked || self.speech_cancel.is_some() {
+            return;
+        }
+        self.speech_checked = true;
+        let Some(python) = self.update_python() else { return };
+        let start = self.speech.lock().map(|f| f.clone()).unwrap_or_default();
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                let mut f = start;
+                let cli = BrainCli {
+                    python,
+                    cancel: crate::host::Cancel::after(SPEECH_STATUS_WAIT),
+                };
+                let r = voice::speech_models::refresh(&mut f, &cli, &cli.cancel.0);
+                (r, f)
+            },
+            |(r, f)| {
+                let line = r.err().or_else(|| voice::speech_models::status_text(&f));
+                with_app(|a| {
+                    if a.speech_cancel.is_none()
+                        && let Ok(mut g) = a.speech.lock()
+                    {
+                        *g = f;
+                    }
+                });
+                pages::background_done(line.as_deref());
+            },
+        );
+    }
+
+    /// Downloads `id`, showing progress in Settings; once it is ready the
+    /// settings switch to it and the brain restarts with `--stt`.
+    fn install_speech(&mut self, id: &'static str) -> Result<(), String> {
+        if self.speech_cancel.is_some() {
+            return Err("A speech model is already downloading.".into());
+        }
+        let python = self
+            .update_python()
+            .ok_or("Speech models come with the installed Freefall (its brain).")?;
+        let cancel = crate::host::Cancel::new();
+        self.speech_cancel = Some(cancel.clone());
+        let shared = self.speech.clone();
+        let start = shared.lock().map(|f| f.clone()).unwrap_or_default();
+        let (jobs, target) = (self.jobs.clone(), self.hwnd.0 as isize);
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                let cli = BrainCli { python, cancel };
+                let mut f = start;
+                let mut last: Option<String> = None;
+                let got = voice::speech_models::install(&mut f, id, &cli, &cli.cancel.0, &mut |s| {
+                    if let Ok(mut g) = shared.lock() {
+                        *g = s.clone();
+                    }
+                    let line = voice::speech_models::status_text(s);
+                    if line.is_some() && line != last {
+                        last = line.clone();
+                        if let Ok(mut q) = jobs.lock() {
+                            q.push_back(Box::new(move || pages::background_done(line.as_deref())));
+                        }
+                        wake(target, WM_APP_JOB);
+                    }
+                });
+                (got, voice::speech_models::ended_text(&f, id, got.is_some()))
+            },
+            |(got, text)| {
+                with_app(|a| {
+                    a.speech_cancel = None;
+                    if let Some(id) = got {
+                        let mut n = a.settings();
+                        let change = voice::speech_models::use_model(&mut n, id);
+                        let _ = a.save(n, change, PageEffect::None);
+                    }
+                });
+                pages::background_done(Some(&text));
+            },
+        );
+        Ok(())
+    }
+
+    /// Settings > Remove the speech model: stop using it (the brain
+    /// restarts without it), then delete its files.
+    fn remove_speech(&mut self) -> Result<Option<String>, String> {
+        let s = self.settings();
+        let m = voice::speech_models::named(&s.speech_model).ok_or("No speech model is chosen.")?;
+        if self.speech_cancel.is_some() {
+            return Err("A speech model is downloading.".into());
+        }
+        let python = self
+            .update_python()
+            .ok_or("Speech models come with the installed Freefall (its brain).")?;
+        let mut n = s.clone();
+        let _ = voice::speech_models::use_model(&mut n, "");
+        self.save(n, SettingsChange::Restart, PageEffect::None)?;
+        let shared = self.speech.clone();
+        let start = shared.lock().map(|f| f.clone()).unwrap_or_default();
+        let (id, name) = (m.id, m.name);
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || {
+                // The brain restarting without the model lets go of its files.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let mut f = start;
+                let cli = BrainCli {
+                    python,
+                    cancel: crate::host::Cancel::after(SPEECH_STATUS_WAIT),
+                };
+                let r = voice::speech_models::remove(&mut f, id, &cli, &cli.cancel.0);
+                if r.is_ok()
+                    && let Ok(mut g) = shared.lock()
+                {
+                    g.removed(id);
+                }
+                r
+            },
+            move |r| {
+                let line = match r {
+                    Ok(()) => format!("{name} was removed."),
+                    Err(e) => e,
+                };
+                pages::background_done(Some(&line));
+            },
+        );
+        Ok(Some(format!("Removing {name}\u{2026}")))
+    }
+
     /// "Go back to vX" (offered after the new build's brain failed twice).
     fn rollback(&mut self) {
         let busy = system::updates::Busy {
@@ -1565,7 +1731,21 @@ impl PagesHost for AppPages {
     }
 
     fn save(&self, new: AppSettings, change: SettingsChange, effect: PageEffect) -> Result<(), String> {
-        with_app(|a| a.save(new, change, effect)).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
+        with_app(|a| {
+            // A speech model that is not here yet is downloaded first; it
+            // is saved (and the brain restarted) once it is ready.
+            let flow = a.speech.lock().map(|f| f.clone()).unwrap_or_default();
+            match voice::speech_models::needs_download(&a.settings(), &new, &flow) {
+                Some(id) => {
+                    let mut kept = new;
+                    kept.speech_model = a.settings().speech_model;
+                    a.install_speech(id)?;
+                    a.save(kept, SettingsChange::Nothing, effect)
+                }
+                None => a.save(new, change, effect),
+            }
+        })
+        .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
         // A picker the save asked for (Background without an app).
         run_pending();
         Ok(())
@@ -1610,13 +1790,22 @@ impl PagesHost for AppPages {
                 .iter()
                 .map(|(c, n)| (c.to_string(), n.to_string()))
                 .collect(),
-            OptionList::SpeechModels => std::iter::once((String::new(), "The model's own".to_string()))
-                .chain(
-                    voice::speech_models::MODELS
-                        .iter()
-                        .map(|m| (m.id.to_string(), format!("{} ({})", m.name, m.size))),
-                )
-                .collect(),
+            OptionList::SpeechModels => {
+                // What is downloaded here (read once, off the UI thread).
+                let flow = with_app(|a| {
+                    a.refresh_speech();
+                    a.speech.lock().map(|f| f.clone()).unwrap_or_default()
+                })
+                .unwrap_or_default();
+                std::iter::once((String::new(), "The model's own".to_string()))
+                    .chain(voice::speech_models::MODELS.iter().map(|m| {
+                        (
+                            m.id.to_string(),
+                            voice::speech_models::option_label(m, &flow.state(m.id)),
+                        )
+                    }))
+                    .collect()
+            }
             OptionList::LiveProviders => vec![
                 (String::new(), "Pick one for the model".into()),
                 ("openai-realtime".into(), "OpenAI Realtime".into()),
@@ -1699,6 +1888,17 @@ impl PagesHost for AppPages {
                 let _ = pages::permissions::open_mic_settings();
                 Ok(None)
             }
+            Action::RemoveSpeechModel => {
+                with_app(|x| x.remove_speech()).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))
+            }
+            Action::CancelSpeechDownload => with_app(|x| match &x.speech_cancel {
+                Some(c) => {
+                    c.cancel();
+                    Ok(Some("Stopping the download\u{2026}".into()))
+                }
+                None => Err("No speech model is downloading.".into()),
+            })
+            .unwrap_or_else(|| Err("Freefall is busy; try again.".into())),
             _ => Ok(None),
         }
     }

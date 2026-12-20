@@ -91,6 +91,11 @@ pub enum Action {
     Permissions,
     CopyReport,
     CheckUpdates,
+    /// Delete the chosen speech model's files (push to talk goes back to
+    /// the model's own speech to text).
+    RemoveSpeechModel,
+    /// Stop the speech model download in progress.
+    CancelSpeechDownload,
 }
 
 /// How a control looks and what it holds.
@@ -477,6 +482,28 @@ pub static BINDINGS: &[Binding] = &[
         Some("speechModel"),
         K::List(OptionList::SpeechModels),
         Restart,
+        E::None,
+    ),
+    b(
+        0x110C,
+        Pane::Voice,
+        "Speech to text",
+        "Stop the download",
+        "A speech model is downloaded before Freefall uses it; the progress shows below.",
+        None,
+        K::Button(Action::CancelSpeechDownload),
+        Nothing,
+        E::None,
+    ),
+    b(
+        0x110D,
+        Pane::Voice,
+        "Speech to text",
+        "Remove the speech model",
+        "Deletes the chosen model's files; push to talk goes back to the model's own speech to text.",
+        None,
+        K::Button(Action::RemoveSpeechModel),
+        Nothing,
         E::None,
     ),
     b(

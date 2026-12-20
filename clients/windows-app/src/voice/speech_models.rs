@@ -340,6 +340,58 @@ pub fn use_model(s: &mut AppSettings, id: &str) -> SettingsChange {
     SettingsChange::Restart
 }
 
+/// The model a settings change picks that is not downloaded yet: it is
+/// downloaded first (with progress and Stop), and saved, restarting the
+/// brain with `--stt`, only once it is ready (Mac: the picker installs
+/// before it switches).
+pub fn needs_download(old: &AppSettings, new: &AppSettings, flow: &SpeechInstall) -> Option<&'static str> {
+    let m = named(&new.speech_model)?;
+    (new.speech_model != old.speech_model && flow.state(m.id) != SpeechModelState::Ready).then_some(m.id)
+}
+
+/// The Settings list's label for a model, with its state here.
+pub fn option_label(m: &LocalSpeechModel, state: &SpeechModelState) -> String {
+    match state {
+        SpeechModelState::Ready => format!("{} (downloaded)", m.name),
+        SpeechModelState::Downloading(p) => format!("{} (downloading {:.0}%)", m.name, p * 100.0),
+        SpeechModelState::Failed(_) => format!("{} ({}, the last download failed)", m.name, m.size),
+        _ => format!("{} ({} to download)", m.name, m.size),
+    }
+}
+
+/// The status line for the flow now: the download's progress, its end, or
+/// why this brain cannot run speech models.
+pub fn status_text(flow: &SpeechInstall) -> Option<String> {
+    if let Some(id) = flow.working() {
+        let name = named(id).map_or(id, |m| m.name);
+        return Some(match flow.progress(id) {
+            Some(p) => format!("Downloading {name}\u{2026} {:.0}%", p * 100.0),
+            None => format!("Downloading {name}\u{2026}"),
+        });
+    }
+    if flow.needs_runtime {
+        return Some("This brain was installed without on-device speech (the local-stt extra).".into());
+    }
+    if flow.unavailable {
+        return Some("On-device speech cannot run on this computer.".into());
+    }
+    None
+}
+
+/// What the user hears when an install ended: the model now used, or why
+/// not (cancelled, failed).
+pub fn ended_text(flow: &SpeechInstall, id: &str, ready: bool) -> String {
+    let name = named(id).map_or(id, |m| m.name);
+    if ready {
+        return format!("{name} is ready. Freefall restarts the brain to use it.");
+    }
+    match flow.state(id) {
+        SpeechModelState::Failed(why) => format!("{name} was not installed: {why}"),
+        SpeechModelState::Missing => format!("The {name} download stopped."),
+        _ => format!("{name} was not installed."),
+    }
+}
+
 /// The whisper server the brain runs when voiceLocal is on without a model.
 pub const LOCAL_STT: &str = "whisper-local";
 
@@ -514,6 +566,37 @@ mod tests {
             calls: RefCell::new(Vec::new()),
             cancel_after: None,
         }
+    }
+
+    #[test]
+    fn a_picked_model_downloads_before_it_is_used() {
+        let old = AppSettings::default();
+        let mut new = old.clone();
+        new.speech_model = "parakeet:v3".into();
+        let mut f = SpeechInstall::new();
+        assert_eq!(needs_download(&old, &new, &f), Some("parakeet:v3"), "not known to be here");
+        f.status_line("parakeet:v3 ready");
+        assert_eq!(needs_download(&old, &new, &f), None, "already downloaded: used at once");
+        new.speech_model.clear();
+        assert_eq!(needs_download(&old, &new, &f), None, "the cloud needs nothing");
+        let m = named("whisper:small").unwrap();
+        assert_eq!(option_label(m, &SpeechModelState::Missing), "Whisper Small (250 MB to download)");
+        assert_eq!(option_label(m, &SpeechModelState::Ready), "Whisper Small (downloaded)");
+        assert_eq!(
+            option_label(m, &SpeechModelState::Downloading(0.42)),
+            "Whisper Small (downloading 42%)"
+        );
+        let no = AtomicBool::new(false);
+        let mut f = SpeechInstall::new();
+        let c = cli(vec!["progress 0.5"], 1);
+        let mut lines = vec![];
+        let got = install(&mut f, "whisper:small", &c, &no, &mut |s| lines.push(status_text(s)));
+        assert_eq!(got, None);
+        assert_eq!(lines[1].as_deref(), Some("Downloading Whisper Small\u{2026} 50%"));
+        assert!(ended_text(&f, "whisper:small", false).contains("not installed"));
+        assert!(ended_text(&f, "whisper:small", true).contains("is ready"));
+        f.status_line("needs-runtime");
+        assert!(status_text(&f).unwrap().contains("local-stt"));
     }
 
     #[test]
