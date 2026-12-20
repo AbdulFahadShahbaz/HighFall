@@ -405,13 +405,14 @@ pub fn history_task(r: &TaskRecord) -> HistoryTask {
     }
 }
 
-/// Every task, newest first; this session's active and queued ones carry
-/// the brain's task id (History's Run now, Mark done, Dismiss).
-pub fn history_tasks(b: &TaskBook) -> Vec<HistoryTask> {
+/// Every task, newest first; while a session is open, its active and
+/// queued ones carry the brain's task id (History's Run now, Mark done,
+/// Dismiss). With no session nothing can be acted on.
+pub fn history_tasks(b: &TaskBook, session_open: bool) -> Vec<HistoryTask> {
     b.recent(usize::MAX)
         .into_iter()
         .map(|r| HistoryTask {
-            live_id: b.live_task_id(r),
+            live_id: b.live_task_id(r).filter(|_| session_open),
             ..history_task(r)
         })
         .collect()
@@ -860,7 +861,7 @@ mod tests {
         b.on_task(&u("1", "done"), 3_000);
         b.on_task(&u("2", "active"), 4_000);
         b.on_task(&u("3", "queued"), 4_500);
-        let h = history_tasks(&b);
+        let h = history_tasks(&b, true);
         assert_eq!(h.len(), 3);
         assert!(
             h.iter()
@@ -869,9 +870,13 @@ mod tests {
         let live = |title: &str| h.iter().find(|t| t.title == title).and_then(|t| t.live_id.clone());
         assert_eq!(live("task 2").as_deref(), Some("2"), "the brain's id, not the book's");
         assert_eq!(live("task 3").as_deref(), Some("3"));
+        assert!(
+            history_tasks(&b, false).iter().all(|t| t.live_id.is_none()),
+            "the session closed: nothing to act on"
+        );
         // A new session: the old ids mean nothing to the new brain session.
         b.begin_session("dry-run", 20_000);
-        assert!(history_tasks(&b).iter().all(|t| t.live_id.is_none()));
+        assert!(history_tasks(&b, true).iter().all(|t| t.live_id.is_none()));
         let r = recent_items(&b, 10_000);
         assert_eq!(r.len(), 1, "only finished tasks");
         assert_eq!(r[0].title, "task 1");

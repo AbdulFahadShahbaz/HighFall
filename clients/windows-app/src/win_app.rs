@@ -771,7 +771,11 @@ impl App {
             },
             HostEvent::Status(st) => {
                 match st {
-                    ConnStatus::Off => self.session = None,
+                    ConnStatus::Off => {
+                        self.session = None;
+                        // History's task buttons need an open session.
+                        self.later_once(Later::RefreshHistory);
+                    }
                     ConnStatus::Unreachable(_) => self.revive_brain(),
                     _ => {}
                 }
@@ -2140,7 +2144,7 @@ fn open_history(hwnd: Option<HWND>) {
     let see = with_app(|a| a.settings().see_freefall).unwrap_or(false);
     let offset = utc_offset_min();
     let cb = HistoryCallbacks {
-        tasks: Box::new(|| with_app(|a| app::history_tasks(&a.book))),
+        tasks: Box::new(|| with_app(|a| app::history_tasks(&a.book, a.session.is_some()))),
         replay: Box::new(|c| {
             with_app(|a| {
                 let s = a.settings();
