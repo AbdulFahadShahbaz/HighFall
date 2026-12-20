@@ -102,6 +102,8 @@ fn client_payloads_fit_the_spec() {
             capture: Some(brain::Capture::App),
             confirmations: Some(false),
             app_notes: Some(true),
+            speed: Some("fastest".into()),
+            overlay_style: Some(serde_json::json!({"text": "white", "background": "navy", "pointer_speed": "slow"})),
         },
     );
     let platforms: Vec<&str> = s["$defs"]["SessionCreate"]["properties"]["platform"]["enum"]

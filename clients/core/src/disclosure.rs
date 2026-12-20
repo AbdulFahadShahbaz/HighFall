@@ -222,6 +222,7 @@ mod tests {
             voice_local: Some(voice_local),
             owner_proof: None,
             routines: None,
+            speed: None,
         }
     }
 

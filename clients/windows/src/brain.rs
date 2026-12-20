@@ -104,7 +104,9 @@ pub fn brain_env(inherited: impl Iterator<Item = (String, String)>, opts: &Brain
 /// ([`brain_env`]), so a stripped key cannot slip through.
 pub fn command_with(python: &Path, addr: SocketAddr, token: &str, opts: &BrainOptions) -> Command {
     let mut cmd = Command::new(python);
-    cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
+    // -u: unbuffered output. -I makes Python ignore PYTHONUNBUFFERED, and a
+    // piped brain.log would otherwise lag by a buffer.
+    cmd.args(["-I", "-B", "-u", "-m", "freefall.cli", "serve", "--host"])
         .arg(addr.ip().to_string())
         .arg("--port")
         .arg(addr.port().to_string());
@@ -583,6 +585,7 @@ mod app_tests {
         let want = [
             "-I",
             "-B",
+            "-u",
             "-m",
             "freefall.cli",
             "serve",

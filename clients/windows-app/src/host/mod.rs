@@ -42,4 +42,4 @@ pub use logs::RotatingLog;
 pub use reconnect::{Backoff, plain_reason};
 pub use state_poll::diff_state;
 pub use subproc::{Cancel, brain_cli};
-pub use worker::{Host, HostOptions, Worker};
+pub use worker::{Host, HostHandle, HostOptions, Worker};

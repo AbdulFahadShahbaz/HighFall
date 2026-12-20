@@ -181,6 +181,13 @@ pub fn ink_op(ink: &InkDraw, m: Option<&Mapping>) -> Option<DrawOp> {
         rect,
         color: ink.color.clone().unwrap_or_else(|| INK_COLOR.into()),
         ttl_ms: ink.ttl_ms.map(|t| t.min(u32::MAX as u64) as u32).unwrap_or(INK_TTL_MS),
+        text: ink
+            .params
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -916,6 +923,32 @@ impl Drop for Host {
     }
 }
 
+/// A cloneable way to reach the worker (voice, pages, the overlay): the
+/// command channel and the status, without the join handle.
+#[derive(Clone)]
+pub struct HostHandle {
+    tx: Sender<HostCommand>,
+    status: Arc<Mutex<ConnStatus>>,
+}
+
+impl Host {
+    pub fn handle(&self) -> HostHandle {
+        HostHandle {
+            tx: self.tx.clone(),
+            status: self.status.clone(),
+        }
+    }
+}
+
+impl HostApi for HostHandle {
+    fn send(&self, c: HostCommand) {
+        let _ = self.tx.send(c);
+    }
+    fn status(&self) -> ConnStatus {
+        self.status.lock().map(|s| s.clone()).unwrap_or(ConnStatus::Off)
+    }
+}
+
 impl HostApi for Host {
     fn send(&self, c: HostCommand) {
         Host::send(self, c);
@@ -1149,6 +1182,8 @@ mod tests {
                 ..Features::default()
             },
             memory: Some("likes tea".into()),
+            speed: None,
+            overlay_style: None,
         }
     }
 
@@ -1678,7 +1713,7 @@ mod tests {
         assert_eq!(shown_countdown(f64::NAN, 5), 0);
         assert!(counts_as_yes(ConfirmSource::Key) && !counts_as_yes(ConfirmSource::Stop));
         let ink: InkDraw = serde_json::from_value(
-            json!({"shape": "arrow", "params": {"x": 0, "y": 0, "w": 50, "h": 25}, "ttl_ms": 900, "color": "#fff"}),
+            json!({"shape": "arrow", "params": {"x": 0, "y": 0, "w": 50, "h": 25, "text": " Here "}, "ttl_ms": 900, "color": "#fff"}),
         )
         .unwrap();
         let m = Mapping {
@@ -1691,8 +1726,10 @@ mod tests {
                 rect,
                 color,
                 ttl_ms,
+                text,
             } => {
                 assert_eq!(shape, "arrow");
+                assert_eq!(text.as_deref(), Some("Here"));
                 assert_eq!(rect, [100.0, 200.0, 100.0, 50.0]);
                 assert_eq!((color.as_str(), ttl_ms), ("#fff", 900));
             }

@@ -94,7 +94,19 @@ impl OverlayPrefs {
     /// From the settings (Mac keys, plus the overlay colour keys kept in
     /// `extra`). Reduced motion and high contrast come from the system.
     pub fn from_settings(s: &AppSettings) -> Self {
-        let colour = |k: &str| s.extra.get(k).and_then(Value::as_str).and_then(Rgba::parse);
+        // The Settings pane and `style` lines keep the look under
+        // overlayStyle {text, background}; the flat keys are older.
+        let style = |k: &str| {
+            s.extra
+                .get(crate::pages::settings_panes::STYLE_KEY)
+                .and_then(|v| v.get(k))
+                .and_then(Value::as_str)
+                .and_then(Rgba::parse)
+        };
+        let colour = |k: &str| {
+            let nested = if k == TEXT_COLOR_KEY { style("text") } else { style("background") };
+            nested.or_else(|| s.extra.get(k).and_then(Value::as_str).and_then(Rgba::parse))
+        };
         OverlayPrefs {
             show_buddy: s.show_buddy,
             follow_cursor: s.follow_cursor,
@@ -1359,6 +1371,7 @@ mod tests {
             rect: [0.0, 0.0, 20.0, 20.0],
             color: "red".into(),
             ttl_ms: 3_000,
+            text: None,
         }));
         assert_eq!(c.drawings().len(), 1);
         let f = c.tick((0.0, 0.0), &no_windows);

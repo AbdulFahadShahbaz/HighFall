@@ -373,6 +373,11 @@ pub fn parse(line: &str) -> Result<Line, String> {
     if is_any_draw_verb(drawn) {
         return Ok(Line::Draw { verb: drawn.into() });
     }
+    // `style ...`: the overlay's look (capability `style`); the overlay
+    // checks the options like a drawing's and never posts input.
+    if verb == "style" {
+        return Ok(Line::Draw { verb: "style".into() });
+    }
     if verb == "point" {
         return point(rest);
     }
@@ -654,6 +659,15 @@ mod tests {
             }
         );
         assert!(open.posts_input(), "open acts, so the mode gate applies");
+    }
+
+    #[test]
+    fn parses_style_as_an_overlay_line() {
+        assert_eq!(
+            parse("style text=white background=indigo").unwrap(),
+            Line::Draw { verb: "style".into() }
+        );
+        assert!(!parse("style pointer=slow").unwrap().posts_input());
     }
 
     #[test]

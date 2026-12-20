@@ -117,6 +117,7 @@ impl SessionFactory for WinFactory {
         if self.overlay.is_none() {
             spec.features.draw = false;
             spec.features.draw_visible = false;
+            spec.features.style = false;
         }
         let cfg = client_config(&spec, scope);
         let background = cfg.mode == freefall_client_core::protocol::Mode::Background;

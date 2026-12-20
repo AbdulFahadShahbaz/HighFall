@@ -711,6 +711,8 @@ impl AppModel {
                 self.notice(&notices::took_over().short, now_ms, &mut out);
             }
             HostEvent::Notice(s) => self.notice(s, now_ms, &mut out),
+            // The look is the overlay's and the settings' business.
+            HostEvent::Style(_) => {}
         }
         out
     }

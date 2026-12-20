@@ -72,6 +72,32 @@ pub struct SessionCreate {
     pub owner_nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_style: Option<OverlayStyle>,
+}
+
+/// session.create speed: the tier the session runs at.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Speed {
+    Default,
+    Fastest,
+}
+
+/// session.create overlay_style: the look the user chose for the overlay.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_speed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

@@ -36,10 +36,13 @@ pub struct Features {
     pub live: bool,
     pub voice_out: bool,
     pub routines: bool,
+    /// The `style` line (overlay colours and pointer speed, Skydive SKY-10):
+    /// only while the overlay is up to apply it.
+    pub style: bool,
 }
 
 /// Everything the host (P1) needs to open one session.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionSpec {
     pub brain_url: String,
     pub owner_token: Option<String>,
@@ -56,6 +59,11 @@ pub struct SessionSpec {
     pub features: Features,
     /// memory.set after session.created (None: memory off).
     pub memory: Option<String>,
+    /// session.create.speed: `default` or `fastest` (Skydive SKY-17).
+    pub speed: Option<String>,
+    /// session.create.overlay_style: the look the user chose (text,
+    /// background, size, pointer_speed), so the planner knows it.
+    pub overlay_style: Option<Value>,
 }
 
 /// Where a confirmation answer came from.
@@ -70,7 +78,7 @@ pub enum ConfirmSource {
 
 /// UI to host (the session worker). Sent on a channel; the host never
 /// blocks the UI thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
     Connect(SessionSpec),
     Disconnect,
@@ -90,7 +98,7 @@ pub enum HostCommand {
         kind: TaskActionKind,
         task_id: String,
     },
-    /// 16 kHz mono s16le PCM, one chunk of push-to-talk.
+    /// 24 kHz mono s16le PCM, one chunk of push-to-talk (core send_audio).
     AudioChunk(Vec<u8>),
     AudioEnd {
         pointer: Option<(f64, f64)>,
@@ -180,6 +188,8 @@ pub enum DrawOp {
         rect: [f64; 4],
         color: String,
         ttl_ms: u32,
+        /// The `text` param of ink.draw (a label beside the shape).
+        text: Option<String>,
     },
 }
 
@@ -234,6 +244,19 @@ pub enum HostEvent {
     },
     TookOver,
     Notice(String),
+    /// A `style` line: the overlay's new look (only the fields it named).
+    Style(OverlayStyle),
+}
+
+/// The overlay's look from a `style` line (Skydive SKY-10/11): colour
+/// names from the draw grammar, size small|normal|large, pointer
+/// slow|normal|fast.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayStyle {
+    pub text: Option<String>,
+    pub background: Option<String>,
+    pub size: Option<String>,
+    pub pointer: Option<String>,
 }
 
 /// A keyboard shortcut: modifiers and a virtual key.

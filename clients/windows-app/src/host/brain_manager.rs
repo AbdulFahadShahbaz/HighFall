@@ -281,12 +281,49 @@ impl Drop for BrainManager {
     }
 }
 
+/// Names a python to run the brain with when there is no bundled one (a
+/// development checkout): `FREEFALL_PYTHON=...\python.exe`.
+pub const PYTHON_ENV: &str = "FREEFALL_PYTHON";
+
+/// The python for the brain: the bundled one next to the app, else
+/// [`PYTHON_ENV`], else the development checkout's `.venv` (only when this
+/// binary was built from a checkout that still has one).
+pub fn pick_python(bundled: Option<PathBuf>, env: Option<PathBuf>, dev: Option<PathBuf>) -> Option<PathBuf> {
+    bundled
+        .or_else(|| env.filter(|p| p.is_file()))
+        .or_else(|| dev.filter(|p| p.is_file()))
+}
+
+/// The development checkout's python: `<repo>/.venv/Scripts/python.exe`
+/// (or `bin/python` elsewhere), when `<repo>/src/freefall` is there too.
+pub fn dev_python() -> Option<PathBuf> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    if !repo.join("src").join("freefall").is_dir() {
+        return None;
+    }
+    let venv = repo.join(".venv");
+    Some(if cfg!(windows) {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    })
+}
+
+/// [`pick_python`] for the app at `exe`.
+pub fn find_python(exe: &Path) -> Option<PathBuf> {
+    pick_python(
+        bundled_python(exe),
+        std::env::var_os(PYTHON_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+        dev_python(),
+    )
+}
+
 /// Starts the real brain process.
 pub struct ProcLauncher;
 
 impl BrainLauncher for ProcLauncher {
     fn python(&self, exe: &Path) -> Option<PathBuf> {
-        bundled_python(exe)
+        find_python(exe)
     }
 
     fn place(&self, asked: SocketAddr) -> Result<Place, String> {
@@ -461,6 +498,23 @@ pub fn probe(asked: SocketAddr) -> Listener {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_brain_python_is_bundled_then_named_then_the_checkouts() {
+        let dir = std::env::temp_dir().join(format!("freefall-pick-python-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("named.exe");
+        let dev = dir.join("dev.exe");
+        std::fs::write(&named, b"").unwrap();
+        std::fs::write(&dev, b"").unwrap();
+        let bundled = Some(PathBuf::from("bundled.exe"));
+        assert_eq!(pick_python(bundled.clone(), Some(named.clone()), None), bundled);
+        assert_eq!(pick_python(None, Some(named.clone()), Some(dev.clone())), Some(named.clone()));
+        assert_eq!(pick_python(None, Some(dir.join("gone.exe")), Some(dev.clone())), Some(dev.clone()));
+        assert_eq!(pick_python(None, None, Some(dir.join("gone.exe"))), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};

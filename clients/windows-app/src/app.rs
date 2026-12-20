@@ -1,0 +1,652 @@
+//! The glue between the packages (P0 phase B), OS-neutral and tested with
+//! fakes: settings to the session and brain specs, the box's and the
+//! shortcuts' actions to what the app does, the task book to the views,
+//! and the brain thread. The Win32 message loop (`win_app`) only carries
+//! these out.
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+
+use serde_json::{Map, Value, json};
+
+use crate::contracts::{
+    AppSettings, CaptureChoice, Features, HostCommand, Mode, OverlayStyle, SessionSpec, SettingsChange,
+};
+use crate::host::{BrainManager, BrainSpec};
+use crate::pages::settings_panes::{self, Effect as PageEffect, Pane};
+use crate::pages::{HistoryStep, HistoryTask};
+use crate::shell::RecentItem;
+use crate::shell::command_box::CommandAction;
+use crate::shell::hotkeys::ShellAction;
+use crate::store::history::{TaskBook, TaskRecord};
+use crate::store::memory::{MemoryStore, memory_set_text};
+use crate::store::models;
+use crate::voice::speech_models;
+
+/// The Recent list's length in the command box.
+pub const RECENT: usize = 3;
+
+/// What the session shares: one app in Private mode (Background always
+/// shares one app), else the chosen display. None: Private mode with no
+/// app picked yet, so nothing can be shared until the user picks one.
+pub fn capture_choice(s: &AppSettings) -> Option<CaptureChoice> {
+    let private = s.capture_mode == "app" || s.mode == Mode::Background;
+    if private {
+        let app = s.private_app.trim();
+        return (!app.is_empty()).then(|| CaptureChoice::App { exe: app.to_string() });
+    }
+    Some(CaptureChoice::WholeScreen {
+        display: s.display.max(1),
+    })
+}
+
+/// The mode the session asks for: the Demo model is always a dry run, and
+/// Drive needs the Allow Drive consent (else Background).
+pub fn session_mode(s: &AppSettings) -> Mode {
+    models::effective_mode(s.mode, &s.provider, s.drive_consent)
+}
+
+/// The Skydive speed tier from the Careful-Fast slider (`speed`, 0 to 1):
+/// the fast end asks the brain for its fastest safe setup.
+pub fn speed_tier(s: &AppSettings) -> &'static str {
+    if s.speed >= 0.99 { "fastest" } else { "default" }
+}
+
+/// The look the user chose for the companion and its cards, sent as
+/// session.create.overlay_style so the planner knows it (Skydive SKY-10/11).
+pub fn overlay_style(s: &AppSettings) -> Value {
+    let mut m = Map::new();
+    if let Some(Value::Object(style)) = s.extra.get(settings_panes::STYLE_KEY) {
+        for k in ["text", "background", "size"] {
+            if let Some(v) = style.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                m.insert(k.into(), json!(v));
+            }
+        }
+    }
+    let pointer = match s.cursor_speed.as_str() {
+        "slow" | "fast" => s.cursor_speed.as_str(),
+        _ => "normal",
+    };
+    m.insert("pointer_speed".into(), json!(pointer));
+    Value::Object(m)
+}
+
+/// A `style` line applied to the settings: the colours must stay readable
+/// together (the Settings pane's WCAG floor), the pointer speed is the
+/// companion's glide. Err says why nothing changed.
+pub fn apply_style(s: &AppSettings, st: &OverlayStyle) -> Result<AppSettings, String> {
+    let mut new = s.clone();
+    let mut style = match new.extra.get(settings_panes::STYLE_KEY) {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    for (k, v) in [("text", &st.text), ("background", &st.background), ("size", &st.size)] {
+        if let Some(v) = v {
+            style.insert(k.into(), json!(v));
+        }
+    }
+    new.extra.insert(settings_panes::STYLE_KEY.into(), Value::Object(style));
+    if let Some(p) = &st.pointer {
+        new.cursor_speed = p.clone();
+    }
+    let (text, bg) = (
+        settings_panes::style_color(&new, "text"),
+        settings_panes::style_color(&new, "background"),
+    );
+    let ratio = settings_panes::contrast(settings_panes::rgb(&text), settings_panes::rgb(&bg));
+    if ratio < settings_panes::MIN_CONTRAST {
+        return Err(format!(
+            "{text} on {bg} is hard to read (contrast {ratio:.1}:1), so the look stays as it was."
+        ));
+    }
+    Ok(new)
+}
+
+/// The capabilities this app has now: drawing only while the overlay is
+/// up, voice.out only while the speaker works.
+pub fn features(overlay_up: bool, voice_out: bool) -> Features {
+    Features {
+        draw: overlay_up,
+        draw_visible: overlay_up,
+        live: true,
+        voice_out,
+        routines: false,
+        style: overlay_up,
+    }
+}
+
+/// session.create for these settings, on the brain at `url`. None when
+/// there is nothing to share yet (Private mode without an app).
+pub fn session_spec(
+    s: &AppSettings,
+    url: &str,
+    token: Option<String>,
+    features: Features,
+    memory: Option<String>,
+) -> Option<SessionSpec> {
+    let capture = capture_choice(s)?;
+    let mode = session_mode(s);
+    Some(SessionSpec {
+        brain_url: url.to_string(),
+        owner_token: token,
+        mode,
+        drive_consent: mode == Mode::Drive && s.drive_consent,
+        capture,
+        confirmations: s.confirm_risky,
+        confirm_cap_s: s.countdown.clamp(1, 10),
+        include_own_windows: s.see_freefall,
+        app_notes: true,
+        features,
+        memory,
+        speed: Some(speed_tier(s).to_string()),
+        overlay_style: Some(overlay_style(s)),
+    })
+}
+
+/// memory.set's text (empty when memory is off or holds nothing).
+pub fn memory_text(s: &AppSettings, m: &MemoryStore) -> Option<String> {
+    let t = memory_set_text(m, s.companion.memory_enabled);
+    (!t.trim().is_empty()).then_some(t)
+}
+
+/// The brain the app starts for these settings: the chosen model, the
+/// speech-to-text and language, and only the keys that model, the Live
+/// model and the cloud voice need.
+pub fn brain_spec(s: &AppSettings) -> BrainSpec {
+    let (stt, stt_language) = speech_models::stt_args(s);
+    let live = Some(s.live_provider.trim()).filter(|l| !l.is_empty());
+    BrainSpec {
+        url: s.brain_url.clone(),
+        app_provider: (!s.provider.trim().is_empty()).then(|| models::spec(&s.provider, &s.model)),
+        stt,
+        stt_language,
+        key_accounts: models::key_accounts(&s.provider, live),
+    }
+}
+
+/// What a settings change needs when the brain is someone else's (Start
+/// the brain off): it cannot be restarted, so the session only reopens.
+pub fn change_for_brain(change: SettingsChange, auto_start_brain: bool) -> SettingsChange {
+    match change {
+        SettingsChange::Restart if !auto_start_brain => SettingsChange::Reconnect,
+        c => c,
+    }
+}
+
+/// One thing the app does, decided here and carried out by the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Do {
+    Host(HostCommand),
+    /// Save these settings, then restart, reconnect or nothing.
+    Save(Box<AppSettings>, SettingsChange, PageEffect),
+    /// Drive was picked: the one-time consent dialog decides.
+    AskDrive,
+    /// Background needs an app: the picker.
+    PickApp,
+    OpenSettings(Pane),
+    OpenHistory,
+    Copy(String),
+    CopyReport,
+    /// Start (or restart) the brain and open the session again.
+    Retry,
+    /// Push to talk: open (true) or close (false) the microphone.
+    Talk(bool),
+    /// Stop speaking, clear the ink.
+    Hush,
+    ToggleBox,
+    /// The user stopped: the model shows it, speech stops.
+    UserStopped,
+    /// Take the offered model (the box's offer card).
+    AcceptOffer,
+    Quit,
+}
+
+/// The command box's actions.
+pub fn on_command(a: CommandAction, s: &AppSettings) -> Vec<Do> {
+    use CommandAction as A;
+    match a {
+        A::Submit(text) => {
+            let t = text.trim();
+            if t.is_empty() {
+                return vec![];
+            }
+            vec![Do::Host(HostCommand::SendText {
+                text: t.to_string(),
+                replay: false,
+                spoken: false,
+                pointer: None,
+            })]
+        }
+        A::Retry => vec![Do::Retry],
+        A::AcceptOffer => vec![Do::AcceptOffer],
+        A::OtherModels => vec![Do::OpenSettings(Pane::Models)],
+        // The mic button toggles: the UI knows whether it is open.
+        A::MicToggled => vec![],
+        A::SetMode(m) => set_mode(s, m),
+        A::DriveLocked => vec![Do::OpenSettings(Pane::Safety)],
+        A::SetLive(on) => {
+            if on {
+                let p = s.live_provider.trim();
+                vec![Do::Host(HostCommand::LiveStart {
+                    provider: (!p.is_empty()).then(|| p.to_string()),
+                    speak: s.voice_on,
+                })]
+            } else {
+                vec![Do::Host(HostCommand::LiveStop)]
+            }
+        }
+        A::CopyAnswer(t) => vec![Do::Copy(t)],
+        A::InsertAnswer(t) => vec![Do::Host(HostCommand::InsertAnswer(t))],
+        A::CopyReport => vec![Do::CopyReport],
+        A::Dismiss | A::Closed => vec![],
+        A::Stop => vec![Do::Host(HostCommand::Stop), Do::UserStopped],
+        A::History => vec![Do::OpenHistory],
+        A::Settings => vec![Do::OpenSettings(Pane::General)],
+        A::Quit => vec![Do::Quit],
+    }
+}
+
+/// The mode picker, with the Settings rules (Drive asks first, Background
+/// shares one app and opens the picker when none is set).
+pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
+    let Some(b) = settings_panes::binding_for_key("mode") else {
+        return vec![];
+    };
+    let value = serde_json::to_value(m).unwrap_or(Value::Null);
+    match settings_panes::apply(s, b, value) {
+        Ok(a) => {
+            let mut out: Vec<Do> = a.commands.into_iter().map(Do::Host).collect();
+            out.push(Do::Save(Box::new(a.settings), a.change, a.effect));
+            if a.pick_app {
+                out.push(Do::PickApp);
+            }
+            out
+        }
+        Err(settings_panes::Refused::NeedsDriveConsent { .. }) => vec![Do::AskDrive],
+        Err(settings_panes::Refused::Problem(_)) => vec![],
+    }
+}
+
+/// The shortcuts' and the hook's actions.
+pub fn on_shell(a: ShellAction) -> Vec<Do> {
+    match a {
+        ShellAction::ToggleBox => vec![Do::ToggleBox],
+        ShellAction::StopTask => vec![Do::Host(HostCommand::Stop), Do::Hush, Do::UserStopped],
+        ShellAction::TalkBegin => vec![Do::Hush, Do::Talk(true)],
+        ShellAction::TalkEnd => vec![Do::Talk(false)],
+        ShellAction::Hush => vec![Do::Hush],
+    }
+}
+
+/// One task of the book as History shows it.
+pub fn history_task(r: &TaskRecord) -> HistoryTask {
+    HistoryTask {
+        id: r.id.clone(),
+        title: r.title.clone(),
+        state: r.state.clone(),
+        mode: r.mode.clone(),
+        started_ms: r.started_ms,
+        ended_ms: r.ended_ms,
+        notes: r.notes.clone(),
+        steps: r
+            .steps
+            .iter()
+            .map(|s| HistoryStep {
+                line: s.line.clone(),
+                text: s.line.clone(),
+                ok: true,
+                clocks: [s.see, s.send, s.think, s.act, s.app, s.check],
+                waited_ms: s.waited_ms,
+            })
+            .collect(),
+    }
+}
+
+/// Every task, newest first.
+pub fn history_tasks(b: &TaskBook) -> Vec<HistoryTask> {
+    b.recent(usize::MAX).into_iter().map(history_task).collect()
+}
+
+/// The command box's Recent list: finished tasks, newest first.
+pub fn recent_items(b: &TaskBook, now_unix_ms: u64) -> Vec<RecentItem> {
+    b.recent(usize::MAX)
+        .into_iter()
+        .filter(|r| r.finished())
+        .take(RECENT)
+        .map(|r| RecentItem {
+            task_id: r.id.clone(),
+            title: r.title.clone(),
+            landed: r.landed(),
+            started_ms: r.started_ms,
+            duration_ms: r.ended_ms.unwrap_or(now_unix_ms).saturating_sub(r.started_ms),
+        })
+        .collect()
+}
+
+/// A ticket and what starting the brain gave: the URL, the owner token
+/// (None: a brain this app did not start) and notes for the user.
+pub type BrainAnswer = (u64, Result<(String, Option<String>, Vec<String>), String>);
+
+enum BrainReq {
+    Ensure(u64, BrainSpec),
+    Stop,
+}
+
+/// The brain manager on its own thread: starting a brain can take up to a
+/// minute, which the UI thread must never wait for. Answers come through
+/// `done` (a queue plus a window message in the app).
+pub struct BrainService {
+    tx: Sender<BrainReq>,
+    join: Option<JoinHandle<()>>,
+    next: u64,
+}
+
+impl BrainService {
+    pub fn spawn(mut manager: BrainManager, done: Box<dyn Fn(BrainAnswer) + Send>) -> BrainService {
+        let (tx, rx): (Sender<BrainReq>, Receiver<BrainReq>) = channel();
+        let join = std::thread::Builder::new()
+            .name("freefall-brain".into())
+            .spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        BrainReq::Ensure(ticket, spec) => done((ticket, manager.ensure(&spec))),
+                        BrainReq::Stop => manager.stop(),
+                    }
+                }
+                manager.stop();
+            })
+            .ok();
+        BrainService { tx, join, next: 0 }
+    }
+
+    /// Ask for a brain for `spec`; the answer carries the returned ticket
+    /// (only the newest ticket's answer counts).
+    pub fn ensure(&mut self, spec: BrainSpec) -> u64 {
+        self.next += 1;
+        let _ = self.tx.send(BrainReq::Ensure(self.next, spec));
+        self.next
+    }
+
+    /// The newest ticket handed out.
+    pub fn latest(&self) -> u64 {
+        self.next
+    }
+
+    /// Stop the brain and the thread (Quit).
+    pub fn shutdown(mut self) {
+        self.stop_thread();
+    }
+
+    fn stop_thread(&mut self) {
+        let _ = self.tx.send(BrainReq::Stop);
+        let (tx, _) = channel();
+        // Dropping the only sender ends the thread's loop.
+        self.tx = tx;
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for BrainService {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{SecretStore, TaskUpdate};
+    use crate::host::brain_manager::{BrainChild, BrainLauncher, Launch};
+    use crate::store::MemVault;
+    use freefall_client_core::owner::Place;
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn settings() -> AppSettings {
+        AppSettings {
+            provider: "OpenAI".into(),
+            model: "gpt-5.5".into(),
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn capture_follows_the_mode_and_the_picked_app() {
+        let mut s = settings();
+        s.mode = Mode::Background;
+        assert_eq!(capture_choice(&s), None, "Background needs an app");
+        s.private_app = "notepad.exe".into();
+        assert_eq!(capture_choice(&s), Some(CaptureChoice::App { exe: "notepad.exe".into() }));
+        s.mode = Mode::DryRun;
+        s.capture_mode = "screen".into();
+        s.display = 0;
+        assert_eq!(capture_choice(&s), Some(CaptureChoice::WholeScreen { display: 1 }));
+        s.capture_mode = "app".into();
+        assert!(matches!(capture_choice(&s), Some(CaptureChoice::App { .. })));
+    }
+
+    #[test]
+    fn drive_needs_the_consent_and_the_demo_model_never_acts() {
+        let mut s = settings();
+        s.mode = Mode::Drive;
+        s.capture_mode = "screen".into();
+        assert_eq!(session_mode(&s), Mode::Background);
+        s.drive_consent = true;
+        assert_eq!(session_mode(&s), Mode::Drive);
+        let spec = session_spec(&s, "ws://x", None, Features::default(), None).unwrap();
+        assert!(spec.drive_consent && spec.mode == Mode::Drive);
+        s.mode = Mode::DryRun;
+        let spec = session_spec(&s, "ws://x", None, Features::default(), None).unwrap();
+        assert!(!spec.drive_consent, "consent goes out only with Drive");
+        s.provider = "Demo".into();
+        s.mode = Mode::Drive;
+        assert_eq!(session_mode(&s), Mode::DryRun);
+    }
+
+    #[test]
+    fn the_session_spec_carries_the_settings() {
+        let mut s = settings();
+        s.mode = Mode::Guide;
+        s.capture_mode = "screen".into();
+        s.display = 2;
+        s.countdown = 40;
+        s.see_freefall = true;
+        s.speed = 1.0;
+        s.cursor_speed = "slow".into();
+        s.extra.insert(
+            settings_panes::STYLE_KEY.into(),
+            json!({"text": "white", "background": "navy", "size": ""}),
+        );
+        let spec = session_spec(&s, "ws://b", Some("tok".into()), features(true, false), Some("m".into())).unwrap();
+        assert_eq!(spec.capture, CaptureChoice::WholeScreen { display: 2 });
+        assert_eq!(spec.confirm_cap_s, 10);
+        assert!(spec.include_own_windows && spec.confirmations && spec.app_notes);
+        assert!(spec.features.draw && spec.features.style && !spec.features.voice_out);
+        assert_eq!(spec.owner_token.as_deref(), Some("tok"));
+        assert_eq!(spec.memory.as_deref(), Some("m"));
+        assert_eq!(spec.speed.as_deref(), Some("fastest"));
+        assert_eq!(
+            spec.overlay_style,
+            Some(json!({"text": "white", "background": "navy", "pointer_speed": "slow"}))
+        );
+        s.speed = 0.5;
+        s.extra.clear();
+        s.cursor_speed = "normal".into();
+        let spec = session_spec(&s, "ws://b", None, features(false, true), None).unwrap();
+        assert_eq!(spec.speed.as_deref(), Some("default"));
+        assert_eq!(spec.overlay_style, Some(json!({"pointer_speed": "normal"})));
+        assert!(!spec.features.draw && !spec.features.style && spec.features.voice_out);
+    }
+
+    #[test]
+    fn a_style_line_changes_the_look_only_when_readable() {
+        let s = settings();
+        let st = OverlayStyle {
+            text: Some("black".into()),
+            background: Some("white".into()),
+            size: Some("large".into()),
+            pointer: Some("slow".into()),
+        };
+        let n = apply_style(&s, &st).unwrap();
+        assert_eq!(n.cursor_speed, "slow");
+        assert_eq!(settings_panes::style_color(&n, "text"), "black");
+        assert_eq!(overlay_style(&n)["size"], json!("large"));
+        let bad = OverlayStyle {
+            text: Some("white".into()),
+            background: Some("yellow".into()),
+            ..OverlayStyle::default()
+        };
+        assert!(apply_style(&n, &bad).unwrap_err().contains("hard to read"));
+    }
+
+    #[test]
+    fn the_brain_spec_names_the_model_voice_and_keys() {
+        let mut s = settings();
+        s.voice_local = true;
+        s.voice_language = "de".into();
+        s.live_provider = "gemini-live".into();
+        let b = brain_spec(&s);
+        assert_eq!(b.url, s.brain_url);
+        assert_eq!(b.app_provider.as_deref(), Some("openai:gpt-5.5"));
+        assert_eq!(b.stt.as_deref(), Some(speech_models::LOCAL_STT));
+        assert_eq!(b.stt_language.as_deref(), Some("de"));
+        assert!(b.key_accounts.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(b.key_accounts.contains(&"GEMINI_API_KEY".to_string()));
+        s.provider.clear();
+        assert_eq!(brain_spec(&s).app_provider, None, "no model chosen yet: the brain's own");
+        assert_eq!(change_for_brain(SettingsChange::Restart, false), SettingsChange::Reconnect);
+        assert_eq!(change_for_brain(SettingsChange::Restart, true), SettingsChange::Restart);
+    }
+
+    #[test]
+    fn box_actions_become_commands() {
+        let s = settings();
+        assert_eq!(on_command(CommandAction::Submit("  ".into()), &s), vec![]);
+        assert!(matches!(
+            &on_command(CommandAction::Submit(" open mail ".into()), &s)[..],
+            [Do::Host(HostCommand::SendText { text, replay: false, spoken: false, pointer: None })] if text == "open mail"
+        ));
+        assert!(matches!(
+            &on_command(CommandAction::Stop, &s)[..],
+            [Do::Host(HostCommand::Stop), Do::UserStopped]
+        ));
+        assert!(matches!(
+            &on_command(CommandAction::SetLive(true), &s)[..],
+            [Do::Host(HostCommand::LiveStart { provider: None, speak: false })]
+        ));
+        assert!(matches!(
+            &on_command(CommandAction::SetLive(false), &s)[..],
+            [Do::Host(HostCommand::LiveStop)]
+        ));
+        assert_eq!(on_command(CommandAction::Quit, &s), vec![Do::Quit]);
+        assert_eq!(on_command(CommandAction::DriveLocked, &s), vec![Do::OpenSettings(Pane::Safety)]);
+        assert_eq!(on_command(CommandAction::CopyAnswer("a".into()), &s), vec![Do::Copy("a".into())]);
+    }
+
+    #[test]
+    fn drive_from_the_picker_asks_first_and_background_picks_an_app() {
+        let mut s = settings();
+        assert_eq!(set_mode(&s, Mode::Drive), vec![Do::AskDrive]);
+        s.drive_consent = true;
+        s.mode = Mode::DryRun;
+        assert!(matches!(
+            &set_mode(&s, Mode::Drive)[..],
+            [Do::Save(n, SettingsChange::Reconnect, _)] if n.mode == Mode::Drive
+        ));
+        let out = set_mode(&s, Mode::Background);
+        assert!(matches!(&out[..], [Do::Save(n, _, _), Do::PickApp] if n.capture_mode == "app"));
+    }
+
+    #[test]
+    fn shortcuts_stop_talk_and_hush() {
+        assert_eq!(
+            on_shell(ShellAction::StopTask),
+            vec![Do::Host(HostCommand::Stop), Do::Hush, Do::UserStopped]
+        );
+        assert_eq!(on_shell(ShellAction::TalkBegin), vec![Do::Hush, Do::Talk(true)]);
+        assert_eq!(on_shell(ShellAction::TalkEnd), vec![Do::Talk(false)]);
+        assert_eq!(on_shell(ShellAction::ToggleBox), vec![Do::ToggleBox]);
+    }
+
+    #[test]
+    fn the_task_book_feeds_history_and_recent() {
+        let mut b = TaskBook::in_memory();
+        b.begin_session("dry-run", 1_000);
+        let u = |id: &str, state: &str| TaskUpdate {
+            task_id: id.into(),
+            state: state.into(),
+            title: format!("task {id}"),
+            notes: vec![],
+            origin: Some("user".into()),
+        };
+        b.on_task(&u("1", "active"), 1_000);
+        b.on_task(&u("1", "done"), 3_000);
+        b.on_task(&u("2", "active"), 4_000);
+        let h = history_tasks(&b);
+        assert_eq!(h.len(), 2);
+        assert!(h.iter().any(|t| t.title == "task 1" && t.state == "done"));
+        let r = recent_items(&b, 10_000);
+        assert_eq!(r.len(), 1, "only finished tasks");
+        assert_eq!(r[0].title, "task 1");
+        assert!(r[0].landed);
+    }
+
+    struct FakeChild;
+    impl BrainChild for FakeChild {
+        fn alive(&mut self) -> bool {
+            true
+        }
+        fn notes(&self) -> Vec<String> {
+            vec![]
+        }
+        fn stop(&mut self) {}
+    }
+    struct FakeLauncher(Arc<Mutex<Vec<Vec<String>>>>);
+    impl BrainLauncher for FakeLauncher {
+        fn python(&self, _exe: &Path) -> Option<PathBuf> {
+            Some(PathBuf::from("python.exe"))
+        }
+        fn place(&self, asked: SocketAddr) -> Result<Place, String> {
+            Ok(Place::Start {
+                addr: asked,
+                moved: None,
+            })
+        }
+        fn start(&mut self, launch: Launch) -> Result<Box<dyn BrainChild>, String> {
+            self.0.lock().unwrap().push(launch.args);
+            Ok(Box::new(FakeChild))
+        }
+    }
+
+    #[test]
+    fn the_brain_starts_off_the_ui_thread_and_answers_with_its_ticket() {
+        let starts = Arc::new(Mutex::new(vec![]));
+        let vault: Arc<dyn SecretStore> = Arc::new(MemVault::new());
+        let m = BrainManager::with_launcher(
+            PathBuf::from("app.exe"),
+            vault,
+            std::env::temp_dir(),
+            Box::new(FakeLauncher(starts.clone())),
+        );
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let mut svc = BrainService::spawn(
+            m,
+            Box::new(move |a| {
+                let _ = tx.lock().unwrap().send(a);
+            }),
+        );
+        let t = svc.ensure(brain_spec(&settings()));
+        let (ticket, r) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((ticket, svc.latest()), (t, t));
+        let (url, token, _) = r.unwrap();
+        assert!(url.starts_with("ws://127.0.0.1:"));
+        assert!(token.is_some());
+        assert!(starts.lock().unwrap()[0].contains(&"--app-provider".to_string()));
+        svc.shutdown();
+    }
+}

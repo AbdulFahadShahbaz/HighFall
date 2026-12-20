@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use super::draw_store::{DrawStore, Placed};
 use super::flight::polyline_len;
 use super::hit_test::bounding;
-use crate::contracts::{Anchor, Clock, DrawOp, GlobalPoint, HostEvent, UiSink};
+use crate::contracts::{Anchor, Clock, DrawOp, GlobalPoint, HostEvent, OverlayStyle, UiSink};
 
 /// How long a Guide point holds the companion on its target, ms.
 pub const POINT_HOLD_MS: u32 = 6_000;
@@ -689,6 +689,48 @@ impl DrawGate {
     }
 }
 
+/// The colour names a `style` line may use (the draw grammar's).
+pub const STYLE_COLORS: &[&str] = &[
+    "red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple", "pink", "brown", "gray",
+    "white", "black",
+];
+
+/// `style [text=COLOR] [background=COLOR] [size=small|normal|large]
+/// [pointer=slow|normal|fast]`: at least one option, each known.
+pub fn parse_style(line: &str) -> Result<OverlayStyle, String> {
+    let rest = line.trim();
+    let rest = rest
+        .get(..5)
+        .filter(|w| w.eq_ignore_ascii_case("style"))
+        .map_or(rest, |_| &rest[5..]);
+    let mut st = OverlayStyle::default();
+    for tok in rest.split_whitespace() {
+        let (k, v) = tok
+            .split_once('=')
+            .ok_or_else(|| format!("bad_command: style takes key=value options, not {tok:?}"))?;
+        let v = v.trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        let allowed: &[&str] = match k.to_ascii_lowercase().as_str() {
+            "text" | "background" | "bg" => STYLE_COLORS,
+            "size" => &["small", "normal", "large"],
+            "pointer" | "speed" => &["slow", "normal", "fast"],
+            _ => return Err(format!("bad_command: style has no option {k:?}")),
+        };
+        if !allowed.contains(&v.as_str()) {
+            return Err(format!("bad_command: style {k}={v} is not one of {}", allowed.join(", ")));
+        }
+        match k.to_ascii_lowercase().as_str() {
+            "text" => st.text = Some(v),
+            "background" | "bg" => st.background = Some(v),
+            "size" => st.size = Some(v),
+            _ => st.pointer = Some(v),
+        }
+    }
+    if st == OverlayStyle::default() {
+        return Err("bad_command: style needs text=, background=, size= or pointer=".into());
+    }
+    Ok(st)
+}
+
 impl CoreOverlay for DrawGate {
     fn line(
         &mut self,
@@ -717,6 +759,12 @@ impl CoreOverlay for DrawGate {
             self.clear();
             return Ok("overlay");
         }
+        // The overlay's look: never a drawing, so not refused while paused.
+        if verb == "style" {
+            let style = parse_style(line)?;
+            self.sink.post(HostEvent::Style(style));
+            return Ok("overlay");
+        }
         if self.shared.paused() {
             return Err(PAUSED.into());
         }
@@ -731,6 +779,30 @@ impl CoreOverlay for DrawGate {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn style_lines_parse_and_unknown_options_are_refused() {
+        let st = parse_style("style text=white background=indigo size=large pointer=slow").unwrap();
+        assert_eq!(st.text.as_deref(), Some("white"));
+        assert_eq!(st.background.as_deref(), Some("indigo"));
+        assert_eq!(st.size.as_deref(), Some("large"));
+        assert_eq!(st.pointer.as_deref(), Some("slow"));
+        assert_eq!(parse_style("style bg=\"Black\"").unwrap().background.as_deref(), Some("black"));
+        assert!(parse_style("style").is_err());
+        assert!(parse_style("style text=chartreuse").is_err());
+        assert!(parse_style("style font=big").is_err());
+        assert!(parse_style("style white").is_err());
+    }
+
+    #[test]
+    fn a_style_line_reaches_the_ui_even_while_paused() {
+        let (mut g, rx, shared) = gate();
+        shared.set_paused(true);
+        let m = mapping();
+        assert_eq!(g.line("style", "style text=black background=white", &m, None, Mode::DryRun), Ok("overlay"));
+        assert!(matches!(rx.try_recv(), Ok(HostEvent::Style(OverlayStyle { text: Some(_), .. }))));
+    }
+
     use super::*;
     use std::sync::mpsc;
 

@@ -61,6 +61,9 @@ pub fn capabilities(features: &Features) -> Vec<String> {
     if features.routines {
         out.push(cap::ROUTINES.to_string());
     }
+    if features.style {
+        out.push(cap::STYLE.to_string());
+    }
     out
 }
 
@@ -83,6 +86,8 @@ pub fn client_config(spec: &SessionSpec, scope: CaptureScope) -> ClientConfig {
     cfg.app_notes = Some(spec.app_notes);
     cfg.owner_token = spec.owner_token.clone();
     cfg.extra_capabilities = capabilities(&spec.features);
+    cfg.speed = spec.speed.clone();
+    cfg.overlay_style = spec.overlay_style.clone();
     cfg
 }
 
@@ -108,32 +113,13 @@ pub fn same_session(a: &SessionSpec, b: &SessionSpec) -> bool {
         && a.include_own_windows == b.include_own_windows
         && a.app_notes == b.app_notes
         && a.features == b.features
+        && a.speed == b.speed
 }
 
-/// Windows lists windows topmost first: the display showing the largest
-/// part of the first visible window of `binding` (equal areas: the earlier
-/// display). The same rule as the CLI's Private mode.
+/// The display showing the largest part of the first visible window of
+/// `binding`: the core's Private-mode rule, shared with the CLI.
 pub fn app_display(binding: TargetBinding, displays: &[DisplayInfo], windows: &[WindowInfo]) -> Option<u32> {
-    let overlap = |a: [f64; 4], b: [f64; 4]| {
-        let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
-        let h = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
-        if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
-    };
-    for window in windows.iter().filter(|w| w.owner == binding && w.on_screen) {
-        let mut best = None;
-        let mut area = 0.0;
-        for d in displays {
-            let a = overlap(window.rect, [d.origin[0], d.origin[1], d.width_pt, d.height_pt]);
-            if a > area {
-                area = a;
-                best = Some(d.id);
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-    }
-    None
+    freefall_client_core::privacy::private_display(binding, displays, windows)
 }
 
 /// The keys and buttons the agent holds, shared with the state probe.
@@ -211,6 +197,8 @@ pub(crate) mod tests {
             app_notes: true,
             features: Features::default(),
             memory: None,
+            speed: None,
+            overlay_style: None,
         }
     }
 
@@ -225,6 +213,7 @@ pub(crate) mod tests {
             live: true,
             voice_out: true,
             routines: false,
+            style: true,
         };
         let cfg = client_config(&s, CaptureScope::FullScreen { display: 2 });
         assert_eq!(cfg.mode, Mode::Background, "Drive without consent is Background");
@@ -235,7 +224,8 @@ pub(crate) mod tests {
         assert_eq!(cfg.confirmations, Some(true));
         assert_eq!(cfg.app_notes, Some(true));
         assert_eq!(cfg.owner_token.as_deref(), Some("tok"));
-        assert_eq!(cfg.extra_capabilities, ["draw", "draw.visible", "live", "voice.out"]);
+        assert_eq!(cfg.extra_capabilities, ["draw", "draw.visible", "live", "voice.out", "style"]);
+        assert_eq!(cfg.speed, None);
         assert_eq!(cfg.scope, CaptureScope::FullScreen { display: 2 });
         s.drive_consent = true;
         s.confirmations = false;

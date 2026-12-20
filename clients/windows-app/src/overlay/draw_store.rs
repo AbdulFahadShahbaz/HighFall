@@ -257,6 +257,7 @@ impl DrawStore {
                 rect,
                 color,
                 ttl_ms,
+                text,
             } => {
                 let shape = match shape.as_str() {
                     "clear" => {
@@ -281,6 +282,7 @@ impl DrawStore {
                     points,
                     anchor,
                     color: (!color.is_empty()).then_some(color),
+                    text,
                     ..Placed::default()
                 };
                 let ttl = if ttl_ms == 0 { LIFE_MS } else { ttl_ms as u64 };
@@ -612,11 +614,13 @@ mod tests {
                 rect: [0.0, 0.0, 50.0, 50.0],
                 color: "red".into(),
                 ttl_ms: 2_000,
+                text: Some("Here".into()),
             },
             0,
         )
         .unwrap();
         assert_eq!(s.items()[0].placed.points.len(), 2);
+        assert_eq!(s.items()[0].placed.text.as_deref(), Some("Here"));
         assert_eq!(s.items()[0].until_ms, 1_200);
         s.apply(
             DrawOp::Point {

@@ -108,6 +108,8 @@ pub mod cap {
     pub const LIVE: &str = "live";
     pub const VOICE_OUT: &str = "voice.out";
     pub const ROUTINES: &str = "routines";
+    /// The `style` line: the overlay's colours, size and pointer speed.
+    pub const STYLE: &str = "style";
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -219,6 +221,14 @@ pub struct SessionCreate {
     /// The brain may add its per-app notes to the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_notes: Option<bool>,
+    /// default or fastest: the speed tier (fastest picks the brain's
+    /// quickest safe setup; the safety checks stay the same).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+    /// The look the user chose for the overlay (text, background, size,
+    /// pointer_speed), so the planner knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_style: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -454,6 +464,9 @@ pub struct SessionCreated {
     /// The brain accepts routines.set from this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routines: Option<bool>,
+    /// The speed tier the session runs at. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

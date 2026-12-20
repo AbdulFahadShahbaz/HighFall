@@ -48,6 +48,10 @@ pub struct ClientConfig {
     /// `app_notes` in session.create: Some(false) keeps the user's per-app
     /// notes out of this session. None: not sent.
     pub app_notes: Option<bool>,
+    /// `speed` in session.create (default or fastest). None: not sent.
+    pub speed: Option<String>,
+    /// `overlay_style` in session.create. None: not sent.
+    pub overlay_style: Option<serde_json::Value>,
 }
 
 impl ClientConfig {
@@ -63,6 +67,8 @@ impl ClientConfig {
             extra_capabilities: Vec::new(),
             confirmations: None,
             app_notes: None,
+            speed: None,
+            overlay_style: None,
         }
     }
 }
@@ -419,6 +425,8 @@ impl<T: Transport> Client<T> {
             capture,
             confirmations: self.cfg.confirmations,
             app_notes: self.cfg.app_notes,
+            speed: self.cfg.speed.clone(),
+            overlay_style: self.cfg.overlay_style.clone(),
         };
         let mut expected = None;
         if let Some(token) = &self.cfg.owner_token {

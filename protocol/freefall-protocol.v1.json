@@ -23,9 +23,17 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "style"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
+  "x-style": {
+    "description": "The overlay's look on request (\"make your text white on dark blue\", \"move the pointer slower\"): one style line, sent only to clients whose session.create capabilities include style, acknowledged with observed.via overlay and never posting input, in every mode. The client keeps the style in its settings, refuses colors that are hard to read together (bad_command with the reason) and sends it back in session.create overlay_style.",
+    "lines": ["style [text=COLOR] [background=COLOR] [size=small|normal|large] [pointer=slow|normal|fast]"],
+    "options": {
+      "COLOR": "an x-draw color name or #RRGGBB",
+      "pointer": "how fast the companion (and in Drive the real pointer) glides"
+    }
+  },
   "x-draw": {
     "description": "Drawing on the user's screen: shapes, ink and the written answer card, sent as ordinary computer.commands lines (acknowledged with observed.via overlay, never posting input) in every mode, Guide included. The brain sends the lines below only to clients whose session.create capabilities include draw; without it only point and the four v1 lines (circle X Y R, arrow X1 Y1 X2 Y2, highlight X Y W H, clear) go out. draw.visible: the client lets its drawing layer into the frames it sends, so the model sees its own marks. Coordinates are frame pixels; #N is an element of the named table (WireCommand.element) and the drawing follows that element. The macOS client implements all of it.",
     "lines": [
@@ -161,7 +169,18 @@
         "platform": {"enum": ["macos", "windows", "linux"], "description": "The keyboard the planner writes for: ctrl shortcuts on windows and linux, cmd on macos. Absent: the brain assumes its own OS."},
         "app_notes": {"type": "boolean"},
         "owner_nonce": {"type": "string", "pattern": "^[A-Za-z0-9]{32,128}$", "description": "Fresh per session, from the app that started the brain only."},
-        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."}
+        "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "hex HMAC-SHA256(owner token, \"freefall owner app\\n\" + owner_nonce). The token itself is never sent."},
+        "speed": {"enum": ["default", "fastest"], "description": "The speed tier. fastest: the brain's quickest safe setup (a shorter settle wait, lower reasoning effort, early speech-to-text); the safety gate and confirmations are unchanged. Absent: default."},
+        "overlay_style": {
+          "type": "object", "additionalProperties": false,
+          "description": "The look the user chose for the client's overlay, so the planner knows it before a style line changes it. Colors are x-draw color names or #RRGGBB.",
+          "properties": {
+            "text": {"type": "string", "maxLength": 32},
+            "background": {"type": "string", "maxLength": 32},
+            "size": {"enum": ["small", "normal", "large"]},
+            "pointer_speed": {"enum": ["slow", "normal", "fast"]}
+          }
+        }
       },
       "examples": [{"client": "Freefall.app/0.3", "displays": [{"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}], "modes": ["dry-run"], "mode": "dry-run", "input_backend": "dry-run", "capabilities": ["ax.query", "ax.elements", "live", "voice.out"]}]
     },
@@ -393,6 +412,7 @@
         "decider": {"type": ["string", "null"]},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
+        "speed": {"enum": ["default", "fastest"], "description": "The speed tier this session runs at (session.create speed). Absent from older brains."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },

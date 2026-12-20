@@ -13,6 +13,7 @@
 //! Pure logic is OS-neutral and tested on any OS; Win32 code is behind
 //! `#[cfg(windows)]`.
 
+pub mod app;
 pub mod context;
 pub mod contracts;
 pub mod host;
