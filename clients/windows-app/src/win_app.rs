@@ -2102,6 +2102,9 @@ fn open_history(hwnd: Option<HWND>) {
                 a.handle.send(c);
             });
         }),
+        send: Box::new(|c| {
+            with_app(|a| a.handle.send(c));
+        }),
         copy: Box::new(|t: &str| crate::shell::clipboard::copy_text(t)),
         utc_offset_min: offset,
         now_ms: Box::new(unix_ms),

@@ -5,7 +5,7 @@
 //! The window draws [`HistoryTask`]s: P0 maps the store's `TaskRecord`s to
 //! them (P2 owns the history file and its retention).
 
-use crate::contracts::HostCommand;
+use crate::contracts::{HostCommand, TaskActionKind};
 
 /// One action of a task.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,6 +41,9 @@ pub struct HistoryTask {
     pub ended_ms: Option<u64>,
     pub notes: Vec<String>,
     pub steps: Vec<HistoryStep>,
+    /// The brain's id of this task while it can be acted on (this
+    /// session's active or queued tasks); None for every other.
+    pub live_id: Option<String>,
 }
 
 impl HistoryTask {
@@ -281,6 +284,49 @@ pub fn replay_command(t: &HistoryTask) -> HostCommand {
     }
 }
 
+/// History's task buttons, in order: Run now (task.activate: stops what
+/// runs and starts this one), Mark done (task.finish) and Dismiss
+/// (task.dismiss: closed as stopped).
+pub const TASK_ACTIONS: [(TaskActionKind, &str); 3] = [
+    (TaskActionKind::Activate, "Run now"),
+    (TaskActionKind::Finish, "Mark done"),
+    (TaskActionKind::Dismiss, "Dismiss"),
+];
+
+/// Which of [`TASK_ACTIONS`] apply to `t`: a queued task can run now or be
+/// dismissed, the active one marked done or dismissed; none for a task of
+/// an earlier session or one that ended.
+pub fn task_actions(t: &HistoryTask) -> Vec<TaskActionKind> {
+    if t.live_id.is_none() {
+        return Vec::new();
+    }
+    match t.state.as_str() {
+        "queued" => vec![TaskActionKind::Activate, TaskActionKind::Dismiss],
+        "active" => vec![TaskActionKind::Finish, TaskActionKind::Dismiss],
+        _ => Vec::new(),
+    }
+}
+
+/// The command for `kind` on `t` (None when it does not apply).
+pub fn task_command(t: &HistoryTask, kind: TaskActionKind) -> Option<HostCommand> {
+    if !task_actions(t).contains(&kind) {
+        return None;
+    }
+    Some(HostCommand::TaskAction {
+        kind,
+        task_id: t.live_id.clone()?,
+    })
+}
+
+/// The status line after a task button.
+pub fn task_action_line(kind: TaskActionKind) -> &'static str {
+    match kind {
+        TaskActionKind::Activate => "Asked Freefall to run this task now.",
+        TaskActionKind::Finish => "Marked as done.",
+        TaskActionKind::Dismiss => "Dismissed.",
+    }
+}
+
 /// A list row: a day heading or a task (index into the filtered list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListRow {
@@ -324,6 +370,8 @@ pub struct HistoryCallbacks {
     pub tasks: Box<dyn Fn() -> Option<Vec<HistoryTask>>>,
     /// Replay in Dry-run: switch to Dry-run and send [`replay_command`].
     pub replay: Box<dyn Fn(HostCommand)>,
+    /// To the session as it is (the task buttons' [`task_command`]).
+    pub send: Box<dyn Fn(HostCommand)>,
     /// Copy text to the clipboard (P3 `copy_text`).
     pub copy: CopyText,
     /// Minutes east of UTC, for Today and Yesterday.
@@ -361,6 +409,8 @@ mod win {
     const ID_COPY: u16 = 23;
     const ID_STATUS: u16 = 24;
     const ID_REFRESH: u16 = 25;
+    /// The task buttons, one per [`TASK_ACTIONS`] entry.
+    const ID_TASK: u16 = 30;
     const EN_CHANGE: u16 = 0x0300;
     const LBN_SELCHANGE: u16 = 1;
     const LEFT: i32 = 250;
@@ -408,10 +458,19 @@ mod win {
                 }
             }
             self.selection = sel;
-            let has = self.selection.is_some();
-            w::enable(w::item(hwnd, ID_REPLAY), has);
-            w::enable(w::item(hwnd, ID_COPY), has);
+            self.buttons(hwnd);
             w::invalidate(hwnd);
+        }
+
+        /// Enables what applies to the task shown.
+        fn buttons(&self, hwnd: HWND) {
+            let t = self.current();
+            w::enable(w::item(hwnd, ID_REPLAY), t.is_some());
+            w::enable(w::item(hwnd, ID_COPY), t.is_some());
+            let can = t.map(task_actions).unwrap_or_default();
+            for (i, (kind, _)) in TASK_ACTIONS.iter().enumerate() {
+                w::enable(w::item(hwnd, ID_TASK + i as u16), can.contains(kind));
+            }
         }
 
         fn current(&self) -> Option<&HistoryTask> {
@@ -435,6 +494,7 @@ mod win {
                     {
                         self.selection = self.visible().get(*i).map(|t| t.id.clone());
                         self.scroll = 0;
+                        self.buttons(hwnd);
                         w::invalidate(hwnd);
                     }
                 }
@@ -442,6 +502,13 @@ mod win {
                     if let Some(t) = self.current() {
                         (self.cb.replay)(replay_command(t));
                         w::set_text(w::item(hwnd, ID_STATUS), "Replaying in Dry-run.");
+                    }
+                }
+                (id, _) if (ID_TASK..ID_TASK + TASK_ACTIONS.len() as u16).contains(&id) => {
+                    let kind = TASK_ACTIONS[(id - ID_TASK) as usize].0;
+                    if let Some(c) = self.current().and_then(|t| task_command(t, kind)) {
+                        (self.cb.send)(c);
+                        w::set_text(w::item(hwnd, ID_STATUS), task_action_line(kind));
                     }
                 }
                 (ID_COPY, _) => {
@@ -663,6 +730,10 @@ mod win {
             f.button(hwnd, "Copy log", LEFT + 176, 440, 100, 30, ID_COPY, false);
             f.button(hwnd, "Refresh", LEFT + 286, 440, 90, 30, ID_REFRESH, false);
             f.label(hwnd, "", LEFT + 386, 446, 140, 34, ID_STATUS, false);
+            for (i, (_, label)) in TASK_ACTIONS.iter().enumerate() {
+                let x = LEFT + 16 + i as i32 * 110;
+                f.button(hwnd, label, x, 476, 100, 28, ID_TASK + i as u16, false);
+            }
         })?;
         OPEN.with(|o| o.set(hwnd.0 as isize));
         w::with_page::<History>(hwnd, |h| h.reload(hwnd));
@@ -826,5 +897,31 @@ mod tests {
         };
         assert_eq!(running.duration_ms(NOW), 5_000);
         assert!(!running.landed() || running.state == "done");
+    }
+
+    #[test]
+    fn task_buttons_act_only_on_this_sessions_open_tasks() {
+        let mut t = task("t1", "Write the report", "active", NOW);
+        assert!(task_actions(&t).is_empty(), "no brain id: an earlier session");
+        assert_eq!(task_command(&t, TaskActionKind::Finish), None);
+        t.live_id = Some("7".into());
+        assert_eq!(task_actions(&t), vec![TaskActionKind::Finish, TaskActionKind::Dismiss]);
+        assert_eq!(
+            task_command(&t, TaskActionKind::Finish),
+            Some(HostCommand::TaskAction {
+                kind: TaskActionKind::Finish,
+                task_id: "7".into()
+            }),
+            "the brain's id, not the book's"
+        );
+        assert_eq!(task_command(&t, TaskActionKind::Activate), None, "already running");
+        t.state = "queued".into();
+        assert_eq!(
+            task_actions(&t),
+            vec![TaskActionKind::Activate, TaskActionKind::Dismiss]
+        );
+        t.state = "done".into();
+        assert!(task_actions(&t).is_empty());
+        assert_eq!(TASK_ACTIONS.len(), 3);
     }
 }

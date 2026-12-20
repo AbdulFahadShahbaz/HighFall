@@ -219,6 +219,16 @@ impl TaskBook {
         });
     }
 
+    /// The brain's id of `r` while it can still be acted on: a task of this
+    /// session that is active or queued (ids start again in every session).
+    pub fn live_task_id(&self, r: &TaskRecord) -> Option<String> {
+        if r.state != "active" && r.state != "queued" {
+            return None;
+        }
+        let prefix = self.run_key("");
+        r.run.as_deref()?.strip_prefix(&prefix).map(str::to_string)
+    }
+
     /// The active task of this session.
     pub fn active_index(&self) -> Option<usize> {
         self.tasks

@@ -355,6 +355,7 @@ pub fn history_task(r: &TaskRecord) -> HistoryTask {
         started_ms: r.started_ms,
         ended_ms: r.ended_ms,
         notes: r.notes.clone(),
+        live_id: None,
         steps: r
             .steps
             .iter()
@@ -369,9 +370,16 @@ pub fn history_task(r: &TaskRecord) -> HistoryTask {
     }
 }
 
-/// Every task, newest first.
+/// Every task, newest first; this session's active and queued ones carry
+/// the brain's task id (History's Run now, Mark done, Dismiss).
 pub fn history_tasks(b: &TaskBook) -> Vec<HistoryTask> {
-    b.recent(usize::MAX).into_iter().map(history_task).collect()
+    b.recent(usize::MAX)
+        .into_iter()
+        .map(|r| HistoryTask {
+            live_id: b.live_task_id(r),
+            ..history_task(r)
+        })
+        .collect()
 }
 
 /// The command box's Recent list: finished tasks, newest first.
@@ -816,9 +824,19 @@ mod tests {
         b.on_task(&u("1", "active"), 1_000);
         b.on_task(&u("1", "done"), 3_000);
         b.on_task(&u("2", "active"), 4_000);
+        b.on_task(&u("3", "queued"), 4_500);
         let h = history_tasks(&b);
-        assert_eq!(h.len(), 2);
-        assert!(h.iter().any(|t| t.title == "task 1" && t.state == "done"));
+        assert_eq!(h.len(), 3);
+        assert!(
+            h.iter()
+                .any(|t| t.title == "task 1" && t.state == "done" && t.live_id.is_none())
+        );
+        let live = |title: &str| h.iter().find(|t| t.title == title).and_then(|t| t.live_id.clone());
+        assert_eq!(live("task 2").as_deref(), Some("2"), "the brain's id, not the book's");
+        assert_eq!(live("task 3").as_deref(), Some("3"));
+        // A new session: the old ids mean nothing to the new brain session.
+        b.begin_session("dry-run", 20_000);
+        assert!(history_tasks(&b).iter().all(|t| t.live_id.is_none()));
         let r = recent_items(&b, 10_000);
         assert_eq!(r.len(), 1, "only finished tasks");
         assert_eq!(r[0].title, "task 1");
