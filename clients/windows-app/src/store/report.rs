@@ -379,6 +379,20 @@ impl Readiness {
     }
 }
 
+impl Readiness {
+    /// The same readiness, whenever it was checked (status.json is written
+    /// again only when something changed).
+    pub fn same_as(&self, other: &Readiness) -> bool {
+        Readiness {
+            checked_at: String::new(),
+            ..self.clone()
+        } == Readiness {
+            checked_at: String::new(),
+            ..other.clone()
+        }
+    }
+}
+
 /// Write status.json atomically.
 pub fn write_status(p: &Path, r: &Readiness) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(r).map_err(|e| e.to_string())?;

@@ -214,6 +214,8 @@ struct App {
     /// Codex printed, and whether a click opened it.
     chatgpt: Option<ChatGptSignIn>,
     first_look_running: bool,
+    /// What status.json says now (written again only on a change).
+    status_written: Option<store::report::Readiness>,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -513,10 +515,12 @@ impl App {
             speech_removal: None,
             chatgpt: None,
             first_look_running: false,
+            status_written: None,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
         app.apply_visibility(&s);
+        app.write_status();
         if let Some(e) = hooks_note {
             app.notice(&format!(
                 "Freefall cannot watch the keyboard, so the talk shortcut and Esc twice do not work yet: {e}"
@@ -765,8 +769,14 @@ impl App {
                 }
                 Err(why) => self.notice(&why),
             },
-            HostEvent::Status(ConnStatus::Off) => self.session = None,
-            HostEvent::Status(ConnStatus::Unreachable(_)) => self.revive_brain(),
+            HostEvent::Status(st) => {
+                match st {
+                    ConnStatus::Off => self.session = None,
+                    ConnStatus::Unreachable(_) => self.revive_brain(),
+                    _ => {}
+                }
+                self.write_status();
+            }
             _ => {}
         }
         // The voice package speaks `say` itself and plays voice_out.
@@ -904,6 +914,9 @@ impl App {
         if self.slow_ticks % 60 == 30 {
             self.daily_update_check();
         }
+        if self.slow_ticks % 30 == 15 {
+            self.write_status();
+        }
         if app::session_mode(&self.settings()) == Mode::Drive && self.session.is_some() {
             // SAFETY: a plain read of the foreground window.
             let fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -916,6 +929,26 @@ impl App {
             for e in o.take_errors() {
                 let _ = e; // drawing errors go to the brain as acks
             }
+        }
+    }
+
+    /// status.json for `freefall doctor`: at start, when the connection
+    /// changes, and every half minute, written only when it changed.
+    fn write_status(&mut self) {
+        let p = pages::permission_status();
+        let exe = std::env::current_exe().unwrap_or_default();
+        let r = app::readiness(
+            unix_ms(),
+            &exe,
+            p.mic,
+            p.elevated_foreground,
+            self.model.shortcut_note.clone(),
+        );
+        if self.status_written.as_ref().is_some_and(|w| w.same_as(&r)) {
+            return;
+        }
+        if store::report::write_status(&self.paths.status, &r).is_ok() {
+            self.status_written = Some(r);
         }
     }
 

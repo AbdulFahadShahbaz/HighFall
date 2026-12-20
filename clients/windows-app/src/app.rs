@@ -124,6 +124,29 @@ pub fn features(overlay_up: bool, voice_out: bool) -> Features {
     }
 }
 
+/// status.json for `freefall doctor` (the Mac's readiness.json): the
+/// microphone as Windows has it, whether the front window lets Freefall
+/// act (an elevated one does not), and the talk shortcut's problem.
+pub fn readiness(
+    now_ms: u64,
+    app_path: &std::path::Path,
+    mic: crate::pages::MicAccess,
+    elevated_foreground: bool,
+    talk_problem: Option<String>,
+) -> crate::store::report::Readiness {
+    use crate::pages::MicAccess;
+    let microphone = match mic {
+        MicAccess::Allowed => "allowed",
+        MicAccess::Denied => "denied",
+        MicAccess::DeniedBySystem => "restricted",
+        MicAccess::Unknown => "not-asked",
+    };
+    let mut r = crate::store::report::Readiness::new(now_ms, app_path, microphone);
+    r.accessibility = !elevated_foreground;
+    r.talk_shortcut_problem = talk_problem;
+    r
+}
+
 /// What a change in the speaker's health does to voice.out, which is in
 /// session.create: None, nothing now (no change, or a task, a question,
 /// the microphone or Live is under way: looked at again later);
@@ -1021,5 +1044,25 @@ mod tests {
             "no session: just record"
         );
         assert_eq!(voice_out_update(false, true, false, false), Some(false));
+    }
+
+    #[test]
+    fn status_json_records_the_microphone_and_the_shortcut() {
+        use crate::pages::MicAccess;
+        let app = std::path::Path::new("C:/Program Files/Freefall/freefall-app.exe");
+        let r = readiness(0, app, MicAccess::DeniedBySystem, false, None);
+        assert_eq!((r.microphone.as_str(), r.accessibility), ("restricted", true));
+        assert_eq!(
+            readiness(0, app, MicAccess::Unknown, false, None).microphone,
+            "not-asked"
+        );
+        let later = readiness(90_000, app, MicAccess::DeniedBySystem, false, None);
+        assert!(r.same_as(&later), "only the time changed: not written again");
+        let elevated = readiness(90_000, app, MicAccess::DeniedBySystem, true, None);
+        assert!(!elevated.accessibility);
+        assert!(!r.same_as(&elevated));
+        let talk = readiness(0, app, MicAccess::Allowed, false, Some("Ctrl+Space is taken".into()));
+        assert_eq!(talk.microphone, "allowed");
+        assert!(!talk.same_as(&readiness(0, app, MicAccess::Allowed, false, None)));
     }
 }
