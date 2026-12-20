@@ -16,6 +16,10 @@ pub trait PcmSink: Send {
     fn flush(&mut self);
     /// Drop everything older than `gid` (stop).
     fn cut(&mut self, gid: u64);
+    /// Milliseconds of audio queued (TTS waits while this is long).
+    fn queued_ms(&self) -> u64 {
+        0
+    }
 }
 
 pub type SharedSink = Arc<Mutex<dyn PcmSink>>;
@@ -75,6 +79,10 @@ impl Default for PcmRing {
 }
 
 impl PcmSink for PcmRing {
+    fn queued_ms(&self) -> u64 {
+        self.buf.len() as u64 * 1000 / 24_000
+    }
+
     fn push_pcm(&mut self, gid: u64, pcm: &[u8]) {
         if gid < self.floor {
             return;
@@ -190,6 +198,9 @@ impl PcmSink for Player {
     }
     fn cut(&mut self, gid: u64) {
         Player::cut(self, gid)
+    }
+    fn queued_ms(&self) -> u64 {
+        self.shared.ring.lock().map(|r| r.queued_ms()).unwrap_or(0)
     }
 }
 

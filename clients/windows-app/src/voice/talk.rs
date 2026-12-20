@@ -6,8 +6,14 @@
 //! - pressed while a task runs, it stops the task instead of recording;
 //! - in Live the microphone is already open, so it only silences;
 //! - a recording is cut at the brain's 120 s cap.
+//!
+//! One physical press is one ChordDown: [`ChordTracker`] drops the hook's
+//! auto-repeat and injected keys, and the controller latches the press
+//! until the release, so a held chord never stops twice, never restarts
+//! after the cap and never retries a microphone that failed.
 
-use crate::contracts::HostCommand;
+use crate::contracts::{Chord, HostCommand};
+use freefall_windows::hooks::{KeyEdge, modifier_bit};
 
 /// The brain's limit for one recording (MAX_TALK_S in server/session.py).
 pub const MAX_TALK_MS: u64 = 120_000;
@@ -46,6 +52,8 @@ impl PartialEq for TalkAction {
 pub struct TalkController {
     since: Option<u64>,
     live: bool,
+    /// The chord is down (set by ChordDown, cleared only by ChordUp).
+    held: bool,
 }
 
 impl TalkController {
@@ -71,6 +79,18 @@ impl TalkController {
     }
 
     /// The microphone could not open: back to idle (nothing to end).
+    /// The microphone went silent too long: end the recording (the brain
+    /// gets what was said); the press stays latched until release.
+    pub fn cut_off(&mut self) -> Vec<TalkAction> {
+        match self.since.take() {
+            Some(_) => vec![
+                TalkAction::StopMic,
+                TalkAction::Send(HostCommand::AudioEnd { pointer: None }),
+            ],
+            None => Vec::new(),
+        }
+    }
+
     pub fn mic_failed(&mut self) {
         self.since = None;
     }
@@ -78,9 +98,13 @@ impl TalkController {
     pub fn on(&mut self, i: TalkInput, busy: bool, now_ms: u64) -> Vec<TalkAction> {
         match i {
             TalkInput::ChordDown => {
+                if self.held {
+                    // The same press (repeat): it already did its work.
+                    return Vec::new();
+                }
+                self.held = true;
                 let mut out = vec![TalkAction::StopSpeech];
                 if self.live || self.since.is_some() {
-                    // Live, or key repeat while recording.
                     return out;
                 }
                 if busy {
@@ -91,10 +115,13 @@ impl TalkController {
                 out.push(TalkAction::StartMic);
                 out
             }
-            TalkInput::ChordUp { pointer } => match self.since.take() {
-                Some(_) => vec![TalkAction::StopMic, TalkAction::Send(HostCommand::AudioEnd { pointer })],
-                None => Vec::new(),
-            },
+            TalkInput::ChordUp { pointer } => {
+                self.held = false;
+                match self.since.take() {
+                    Some(_) => vec![TalkAction::StopMic, TalkAction::Send(HostCommand::AudioEnd { pointer })],
+                    None => Vec::new(),
+                }
+            }
             TalkInput::Esc => vec![TalkAction::StopSpeech],
             TalkInput::Tick => match self.since {
                 Some(t) if now_ms.saturating_sub(t) >= MAX_TALK_MS => {
@@ -106,6 +133,64 @@ impl TalkController {
                 }
                 _ => Vec::new(),
             },
+        }
+    }
+}
+
+/// Turns the hook's key edges into talk inputs for one chord: a Down once
+/// per physical press with exactly the chord's modifiers and not injected,
+/// an Up when the main key or one of its modifiers is released, and Esc.
+#[derive(Debug, Clone, Default)]
+pub struct ChordTracker {
+    chord: Option<Chord>,
+    held: bool,
+}
+
+/// VK_ESCAPE.
+pub const VK_ESCAPE: u32 = 0x1B;
+
+impl ChordTracker {
+    pub fn new(chord: Option<Chord>) -> Self {
+        ChordTracker { chord, held: false }
+    }
+
+    /// Settings changed the chord; a press in progress ends.
+    pub fn set_chord(&mut self, chord: Option<Chord>) -> Option<TalkInput> {
+        self.chord = chord;
+        std::mem::take(&mut self.held).then_some(TalkInput::ChordUp { pointer: None })
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// `pointer` is the cursor now (used on release).
+    pub fn on_edge(&mut self, e: KeyEdge, pointer: Option<(f64, f64)>) -> Option<TalkInput> {
+        match e {
+            KeyEdge::Down { vk, mods, injected } => {
+                if injected {
+                    return None;
+                }
+                if let Some(c) = self.chord
+                    && vk == c.vk
+                    && mods == c.mod_bits()
+                {
+                    if self.held {
+                        return None;
+                    }
+                    self.held = true;
+                    return Some(TalkInput::ChordDown);
+                }
+                (vk == VK_ESCAPE && !self.held).then_some(TalkInput::Esc)
+            }
+            KeyEdge::Up { vk, .. } => {
+                let c = self.chord?;
+                if self.held && (vk == c.vk || modifier_bit(vk) & c.mod_bits() != 0) {
+                    self.held = false;
+                    return Some(TalkInput::ChordUp { pointer });
+                }
+                None
+            }
         }
     }
 }
@@ -124,8 +209,8 @@ mod tests {
         let a = t.on(TalkInput::ChordDown, false, 0);
         assert_eq!(a, vec![TalkAction::StopSpeech, TalkAction::StartMic]);
         assert!(t.listening());
-        // Key repeat while held does nothing more than silence.
-        assert_eq!(t.on(TalkInput::ChordDown, false, 50), vec![TalkAction::StopSpeech]);
+        // Key repeat while held does nothing.
+        assert!(t.on(TalkInput::ChordDown, false, 50).is_empty());
         let a = t.on(
             TalkInput::ChordUp {
                 pointer: Some((10.0, 20.0)),
@@ -186,6 +271,7 @@ mod tests {
         t.on(TalkInput::ChordDown, false, 0);
         t.set_live(true);
         assert!(t.live() && !t.listening());
+        assert!(t.on(TalkInput::ChordUp { pointer: None }, false, 5).is_empty());
         assert_eq!(t.on(TalkInput::ChordDown, false, 10), vec![TalkAction::StopSpeech]);
         assert!(t.on(TalkInput::ChordUp { pointer: None }, false, 20).is_empty());
         t.set_live(false);
@@ -193,5 +279,90 @@ mod tests {
         t.mic_failed();
         assert!(!t.listening());
         assert!(t.on(TalkInput::ChordUp { pointer: None }, false, 40).is_empty());
+    }
+
+    #[test]
+    fn one_press_does_its_work_once() {
+        // Busy: repeats send no second Stop, and the task ending mid-press
+        // does not open the microphone.
+        let mut t = TalkController::new();
+        assert_eq!(t.on(TalkInput::ChordDown, true, 0).len(), 2);
+        assert!(t.on(TalkInput::ChordDown, true, 30).is_empty());
+        assert!(t.on(TalkInput::ChordDown, false, 60).is_empty());
+        t.on(TalkInput::ChordUp { pointer: None }, false, 90);
+        assert_eq!(t.on(TalkInput::ChordDown, false, 100)[1], TalkAction::StartMic);
+        // The cap: still held, repeats do not start a new recording.
+        t.on(TalkInput::Tick, false, 100 + MAX_TALK_MS);
+        assert!(!t.listening());
+        assert!(t.on(TalkInput::ChordDown, false, 200 + MAX_TALK_MS).is_empty());
+        t.on(TalkInput::ChordUp { pointer: None }, false, 300 + MAX_TALK_MS);
+        // A microphone that failed is not retried by repeats.
+        let mut t = TalkController::new();
+        t.on(TalkInput::ChordDown, false, 0);
+        t.mic_failed();
+        assert!(t.on(TalkInput::ChordDown, false, 30).is_empty());
+        t.on(TalkInput::ChordUp { pointer: None }, false, 60);
+        assert_eq!(t.on(TalkInput::ChordDown, false, 90)[1], TalkAction::StartMic);
+        // Cut off (stalled microphone): ended once, latched until release.
+        assert_eq!(t.cut_off()[0], TalkAction::StopMic);
+        assert!(t.cut_off().is_empty());
+        assert!(t.on(TalkInput::ChordDown, false, 120).is_empty());
+    }
+
+    fn ctrl_space() -> Chord {
+        Chord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0x20,
+        }
+    }
+
+    fn down(vk: u32, mods: u8, injected: bool) -> KeyEdge {
+        KeyEdge::Down { vk, mods, injected }
+    }
+
+    fn up(vk: u32, mods: u8) -> KeyEdge {
+        KeyEdge::Up {
+            vk,
+            mods,
+            injected: false,
+        }
+    }
+
+    #[test]
+    fn the_tracker_turns_key_edges_into_one_press() {
+        use freefall_windows::hooks::{MOD_CTRL, MOD_SHIFT};
+        let mut k = ChordTracker::new(Some(ctrl_space()));
+        let p = Some((5.0, 6.0));
+        // Ctrl down alone is nothing; Space with Ctrl is the press.
+        assert_eq!(k.on_edge(down(0xA2, MOD_CTRL, false), p), None);
+        assert_eq!(k.on_edge(down(0x20, MOD_CTRL, false), p), Some(TalkInput::ChordDown));
+        // Auto-repeat.
+        assert_eq!(k.on_edge(down(0x20, MOD_CTRL, false), p), None);
+        assert!(k.held());
+        // Releasing Ctrl first ends it.
+        assert_eq!(k.on_edge(up(0xA2, 0), p), Some(TalkInput::ChordUp { pointer: p }));
+        assert_eq!(k.on_edge(up(0x20, 0), p), None);
+        // Extra modifiers, injected keys and plain Space are not the chord.
+        assert_eq!(k.on_edge(down(0x20, MOD_CTRL | MOD_SHIFT, false), p), None);
+        assert_eq!(k.on_edge(down(0x20, MOD_CTRL, true), p), None);
+        assert_eq!(k.on_edge(down(0x20, 0, false), p), None);
+        // Released by the main key.
+        k.on_edge(down(0x20, MOD_CTRL, false), p);
+        assert_eq!(
+            k.on_edge(up(0x20, MOD_CTRL), None),
+            Some(TalkInput::ChordUp { pointer: None })
+        );
+        // Esc (not injected).
+        assert_eq!(k.on_edge(down(VK_ESCAPE, 0, false), p), Some(TalkInput::Esc));
+        assert_eq!(k.on_edge(down(VK_ESCAPE, 0, true), p), None);
+        // Changing the chord mid-press releases it; no chord, no press.
+        k.on_edge(down(0x20, MOD_CTRL, false), p);
+        assert_eq!(k.set_chord(None), Some(TalkInput::ChordUp { pointer: None }));
+        assert_eq!(k.on_edge(down(0x20, MOD_CTRL, false), p), None);
+        assert_eq!(k.on_edge(up(0x20, 0), p), None);
+        assert_eq!(k.set_chord(Some(ctrl_space())), None);
     }
 }

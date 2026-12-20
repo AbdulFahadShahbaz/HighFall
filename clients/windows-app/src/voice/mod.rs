@@ -79,6 +79,11 @@ pub enum VoiceEvent {
 }
 
 pub type Events = Arc<dyn Fn(VoiceEvent) + Send + Sync>;
+
+/// A stall this long stops the microphone (the 2 s warning plus 10 s).
+pub const MIC_STOP_AFTER_MS: u64 = StallWatch::DEFAULT_MS + 10_000;
+pub const LIVE_MIC_STOPPED: &str = "Microphone stopped: Live is off";
+pub const TALK_MIC_STOPPED: &str = "Microphone stopped: no sound";
 pub type SharedHost = Arc<Mutex<Box<dyn HostApi>>>;
 
 /// What [`Voice`] is built from (fakes in tests; real ones in P0 wiring:
@@ -107,6 +112,8 @@ pub struct Voice {
     clock: Arc<dyn Clock + Sync>,
     events: Events,
     talk: TalkController,
+    chord: talk::ChordTracker,
+    voice_kept_local: bool,
     live: LiveController,
     kept: Arc<Mutex<KeptAudio>>,
     stall: Arc<Mutex<StallWatch>>,
@@ -135,6 +142,8 @@ impl Voice {
             clock: d.clock,
             events: d.events,
             talk: TalkController::new(),
+            chord: talk::ChordTracker::new(None),
+            voice_kept_local: false,
             live: LiveController::new(),
             kept: Arc::new(Mutex::new(KeptAudio::new())),
             stall: Arc::new(Mutex::new(StallWatch::new(StallWatch::DEFAULT_MS))),
@@ -154,6 +163,32 @@ impl Voice {
     /// The Settings > Voice language for the fallback recognizer.
     pub fn set_language(&mut self, code: &str) {
         self.language = code.to_string();
+    }
+
+    /// The voice stays on this computer (voiceLocal or a speech model):
+    /// Live is refused, and ended on the next session.
+    pub fn set_voice_kept_local(&mut self, on: bool) {
+        self.voice_kept_local = on;
+    }
+
+    /// The talk chord from settings (companion.talk).
+    pub fn set_talk_chord(&mut self, chord: Option<crate::contracts::Chord>) {
+        if let Some(i) = self.chord.set_chord(chord) {
+            let _ = self.on_talk(i);
+        }
+    }
+
+    /// A key edge from the hook (`Monitor::start_with_keys`). `pointer`:
+    /// the cursor now, sent with input.audio.end.
+    pub fn on_key_edge(
+        &mut self,
+        e: freefall_windows::hooks::KeyEdge,
+        pointer: Option<(f64, f64)>,
+    ) -> Result<(), String> {
+        match self.chord.on_edge(e, pointer) {
+            Some(i) => self.on_talk(i),
+            None => Ok(()),
+        }
     }
 
     /// A task is running (the talk chord then stops it).
@@ -189,9 +224,30 @@ impl Voice {
             let a = self.talk.on(TalkInput::Tick, self.busy, now);
             let _ = self.run_talk(a);
         }
-        let stalled = self.stall.lock().map(|mut s| s.check(now)).unwrap_or(false);
+        let (stalled, stalled_for) = self
+            .stall
+            .lock()
+            .map(|mut s| (s.check(now), s.stalled_for(now)))
+            .unwrap_or((false, None));
         if stalled {
             (self.events)(VoiceEvent::Stalled);
+        }
+        // No sound for 12 s: the microphone is stopped (as on the Mac).
+        if stalled_for.is_some_and(|ms| ms >= MIC_STOP_AFTER_MS) {
+            if self.live.is_on() {
+                self.stop_live();
+                (self.events)(VoiceEvent::Error {
+                    short: LIVE_MIC_STOPPED.into(),
+                    full: LIVE_MIC_STOPPED.into(),
+                });
+            } else {
+                let a = self.talk.cut_off();
+                let _ = self.run_talk(a);
+                (self.events)(VoiceEvent::Error {
+                    short: TALK_MIC_STOPPED.into(),
+                    full: TALK_MIC_STOPPED.into(),
+                });
+            }
         }
     }
 
@@ -237,7 +293,15 @@ impl Voice {
             self.clock.clone(),
             self.events.clone(),
         );
+        // Push to talk never sends past the brain's 120 s: one byte over
+        // and the brain drops the whole recording (session.py audio_overflow).
+        let mut sent = 0usize;
+        let cap = if live { usize::MAX } else { kept_audio::MAX_BYTES };
         let on_chunk = Box::new(move |chunk: Vec<u8>, lv: f32| {
+            if sent + chunk.len() > cap {
+                return;
+            }
+            sent += chunk.len();
             if let Ok(mut k) = kept.lock() {
                 k.push(&chunk);
             }
@@ -364,10 +428,12 @@ impl Voice {
     /// Host events voice reacts to.
     pub fn on_host_event(&mut self, e: &HostEvent) {
         match e {
-            HostEvent::Created(_) => {
+            HostEvent::Created(info) => {
                 if let Ok(mut f) = self.fallback.lock() {
                     f.reset();
                 }
+                let a = self.live.on_session(info.voice_local || self.voice_kept_local);
+                self.run_live(a);
             }
             HostEvent::Say(text) => {
                 self.say(text);
@@ -382,7 +448,9 @@ impl Voice {
                 self.run_live(a);
             }
             HostEvent::Stopped { .. } | HostEvent::TookOver => self.hush(),
-            HostEvent::Status(crate::contracts::ConnStatus::Off | crate::contracts::ConnStatus::Unreachable(_)) => {
+            // Disconnected on purpose: Live ends. A drop (Unreachable,
+            // Connecting) keeps it; the next Created starts it again.
+            HostEvent::Status(crate::contracts::ConnStatus::Off) => {
                 if self.live.is_on() {
                     // The session is gone: no live.stop to send.
                     self.close_mic();
@@ -635,12 +703,109 @@ mod tests {
         r.voice.begin_talk().unwrap();
         assert!(!r.voice.listening());
         assert_eq!(r.host.take(), vec!["stop"]);
+        r.voice.end_talk(None);
+        assert!(r.host.take().is_empty(), "nothing was recorded");
         r.voice.set_busy(false);
         r.voice.begin_talk().unwrap();
         r.now.fetch_add(talk::MAX_TALK_MS, Ordering::SeqCst);
         r.voice.tick();
         assert!(!r.voice.listening());
         assert_eq!(r.host.take(), vec!["chunk 1920", "chunk 100", "end None"]);
+    }
+
+    #[test]
+    fn key_edges_drive_push_to_talk() {
+        use freefall_windows::hooks::{KeyEdge, MOD_CTRL};
+        let mut r = rig(false, MicAccess::Allowed);
+        let chord = crate::contracts::Chord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0x20,
+        };
+        r.voice.set_talk_chord(Some(chord));
+        let down = KeyEdge::Down {
+            vk: 0x20,
+            mods: MOD_CTRL,
+            injected: false,
+        };
+        r.voice.on_key_edge(down, None).unwrap();
+        r.voice.on_key_edge(down, None).unwrap();
+        assert_eq!(r.mic.take(), vec!["mic started None"], "auto-repeat opens nothing more");
+        r.voice
+            .on_key_edge(
+                KeyEdge::Up {
+                    vk: 0xA2,
+                    mods: 0,
+                    injected: false,
+                },
+                Some((1.0, 2.0)),
+            )
+            .unwrap();
+        assert_eq!(r.host.take(), vec!["chunk 1920", "chunk 100", "end Some((1.0, 2.0))"]);
+        // Changing the chord mid-press ends the recording.
+        r.voice.on_key_edge(down, None).unwrap();
+        r.voice.set_talk_chord(None);
+        assert!(!r.voice.listening());
+        assert_eq!(r.host.take().last().map(String::as_str), Some("end None"));
+    }
+
+    #[test]
+    fn a_silent_microphone_is_stopped_after_12_seconds() {
+        let mut r = rig(false, MicAccess::Allowed);
+        r.voice.begin_talk().unwrap();
+        r.now.fetch_add(3_000, Ordering::SeqCst);
+        r.voice.tick();
+        assert!(r.voice.listening());
+        r.now.fetch_add(MIC_STOP_AFTER_MS, Ordering::SeqCst);
+        r.voice.tick();
+        assert!(!r.voice.listening());
+        assert_eq!(r.host.take().last().map(String::as_str), Some("end None"));
+        assert!(
+            r.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, VoiceEvent::Error { short, .. } if short == TALK_MIC_STOPPED))
+        );
+        // Live: Live ends.
+        let mut r = rig(false, MicAccess::Allowed);
+        r.voice.start_live("", false, false).unwrap();
+        r.now.fetch_add(3_000, Ordering::SeqCst);
+        r.voice.tick();
+        r.now.fetch_add(MIC_STOP_AFTER_MS, Ordering::SeqCst);
+        r.voice.tick();
+        assert!(!r.voice.live_on());
+        assert_eq!(r.host.take().last().map(String::as_str), Some("live.stop"));
+    }
+
+    #[test]
+    fn push_to_talk_never_sends_past_the_brain_cap() {
+        struct Flood;
+        struct Done;
+        impl MicStream for Done {
+            fn stop(self: Box<Self>) {}
+        }
+        impl MicSource for Flood {
+            fn start(&mut self, _: Option<&str>, mut on_chunk: mic::OnChunk) -> Result<Box<dyn MicStream>, String> {
+                for _ in 0..(kept_audio::MAX_BYTES / 1920 + 5) {
+                    on_chunk(vec![0; 1920], 0.0);
+                }
+                Ok(Box::new(Done))
+            }
+        }
+        let mut r = rig(false, MicAccess::Allowed);
+        r.voice.mic = Box::new(Flood);
+        r.voice.begin_talk().unwrap();
+        r.voice.end_talk(None);
+        let sent = r.host.take();
+        assert_eq!(
+            sent.len(),
+            kept_audio::MAX_BYTES / 1920 + 1,
+            "every chunk up to the cap, then AudioEnd"
+        );
+        assert_eq!(sent.last().map(String::as_str), Some("end None"));
     }
 
     #[test]
@@ -753,6 +918,22 @@ mod tests {
         }));
         assert!(!r.voice.live_on());
         assert_eq!(r.mic.take().last().map(String::as_str), Some("mic stopped"));
+        r.voice.start_live("", false, false).unwrap();
+        r.host.take();
+        // A drop keeps Live; the new session gets live.start again.
+        r.voice
+            .on_host_event(&HostEvent::Status(ConnStatus::Unreachable("refused".into())));
+        assert!(r.voice.live_on());
+        r.voice.on_host_event(&HostEvent::Created(Default::default()));
+        assert_eq!(r.host.take(), vec!["live.start None false"]);
+        // A session whose voice stays local ends it.
+        let info = crate::contracts::SessionInfo {
+            voice_local: true,
+            ..Default::default()
+        };
+        r.voice.on_host_event(&HostEvent::Created(info));
+        assert!(!r.voice.live_on());
+        assert!(!r.host.take().contains(&"live.stop".to_string()));
         r.voice.start_live("", false, false).unwrap();
         r.voice.on_host_event(&HostEvent::Status(ConnStatus::Off));
         assert!(!r.voice.live_on());

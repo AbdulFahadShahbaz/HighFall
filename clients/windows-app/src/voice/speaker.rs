@@ -229,13 +229,29 @@ impl Drop for SpeechWorker {
 pub type Sink = Arc<Mutex<dyn crate::voice::playback::PcmSink>>;
 
 /// Push PCM if the line is still current.
+/// Push PCM in 1 s pieces while the line is current, waiting while more
+/// than [`AHEAD_MS`] is queued, so a long line (or a stream faster than
+/// real time) never overruns the player's cap.
 pub fn play(sink: &Sink, line: &Line<'_>, pcm: &[u8]) {
-    if (line.current)()
-        && let Ok(mut s) = sink.lock()
-    {
-        s.push_pcm(line.gid, pcm);
+    for piece in pcm.chunks(48_000) {
+        loop {
+            if !(line.current)() {
+                return;
+            }
+            let queued = sink.lock().map(|s| s.queued_ms()).unwrap_or(0);
+            if queued < AHEAD_MS {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Ok(mut s) = sink.lock() {
+            s.push_pcm(line.gid, piece);
+        }
     }
 }
+
+/// How far ahead of the speaker a TTS line is queued.
+pub const AHEAD_MS: u64 = 3_000;
 
 #[cfg(test)]
 mod tests {
@@ -301,6 +317,35 @@ mod tests {
         s.voice_engine = "cloud".into();
         s.voice_rate = 7.0;
         assert!(matches!(choose_engine(&s, true), EngineChoice::OpenAi { rate, .. } if rate == 1.0));
+    }
+
+    #[test]
+    fn long_lines_wait_for_the_player_and_stop_when_stale() {
+        let ring = Arc::new(Mutex::new(PcmRing::default()));
+        let sink: Sink = ring.clone();
+        let gen_ = Generation::new();
+        let g2 = gen_.clone();
+        let current = move || g2.is_current(0);
+        let line = Line {
+            text: "x",
+            gid: 0,
+            current: &current,
+        };
+        // 10 s of audio: 3 s go in at once (1 s pieces up to AHEAD_MS),
+        // then play() waits; a stop ends the wait without queueing more.
+        let pcm = vec![0u8; 24_000 * 2 * 10];
+        let (r2, gen3) = (ring.clone(), gen_.clone());
+        let stopper = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            while r2.lock().unwrap().queued_ms() < 3_000 && t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            gen3.bump();
+        });
+        play(&sink, &line, &pcm);
+        stopper.join().unwrap();
+        assert_eq!(ring.lock().unwrap().queued_ms(), 3_000);
     }
 
     #[test]

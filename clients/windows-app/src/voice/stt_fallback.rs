@@ -158,8 +158,8 @@ mod win {
     use windows::Win32::Media::Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX};
     use windows::Win32::Media::Speech::{
         ISpObjectToken, ISpObjectTokenCategory, ISpRecoGrammar, ISpRecoResult, ISpRecognizer, ISpStream,
-        SPCAT_RECOGNIZERS, SPEI_END_SR_STREAM, SPEI_FALSE_RECOGNITION, SPEI_RECOGNITION, SPEVENT, SPLO_STATIC,
-        SPRS_ACTIVE, SpInprocRecognizer, SpObjectTokenCategory, SpStream,
+        SPCAT_RECOGNIZERS, SPEI_END_SR_STREAM, SPEI_FALSE_RECOGNITION, SPEI_RECOGNITION, SPEI_RESERVED1,
+        SPEI_RESERVED2, SPEVENT, SPLO_STATIC, SPRS_ACTIVE, SpInprocRecognizer, SpObjectTokenCategory, SpStream,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -168,8 +168,10 @@ mod win {
     /// SPDFID_WaveFormatEx (sapi.h).
     const SPDFID_WAVEFORMATEX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
 
+    /// SPFEI(): the event bit plus SPFEI_FLAGCHECK (SPEI_RESERVED1 and 2),
+    /// which SetInterest requires (sapi.h).
     fn bit(e: i32) -> u64 {
-        1u64 << e
+        (1u64 << e) | (1u64 << SPEI_RESERVED1.0) | (1u64 << SPEI_RESERVED2.0)
     }
 
     fn err(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -194,7 +196,10 @@ mod win {
         unsafe {
             let rec: ISpRecognizer =
                 CoCreateInstance(&SpInprocRecognizer, None, CLSCTX_ALL).map_err(err("recognizer"))?;
-            if let Some(tok) = lang.and_then(recognizer_token) {
+            // A language with no recognizer here is an error (the brain's
+            // message then shows), never a transcript in another language.
+            if let Some(lang) = lang {
+                let tok = recognizer_token(lang).ok_or("no speech recognizer for this language")?;
                 rec.SetRecognizer(&tok).map_err(err("language"))?;
             }
             let mem = SHCreateMemStream(Some(pcm16k)).ok_or("memory stream")?;

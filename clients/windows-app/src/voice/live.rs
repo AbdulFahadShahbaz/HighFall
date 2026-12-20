@@ -40,6 +40,9 @@ pub const REFUSED_LOCAL: &str = "Live is off while your voice stays on this comp
 pub struct LiveController {
     on: bool,
     fps: Option<f64>,
+    /// What live.start carried, to send again after a reconnect.
+    provider: Option<String>,
+    speak: bool,
 }
 
 impl LiveController {
@@ -72,10 +75,12 @@ impl LiveController {
             return Err(REFUSED_LOCAL.to_string());
         }
         self.on = true;
+        self.provider = Self::provider(provider);
+        self.speak = speak;
         Ok(vec![
             LiveAction::StartMic,
             LiveAction::Send(HostCommand::LiveStart {
-                provider: Self::provider(provider),
+                provider: self.provider.clone(),
                 speak,
             }),
             LiveAction::Listening(true),
@@ -107,6 +112,31 @@ impl LiveController {
             LiveAction::Listening(false),
             LiveAction::Error("Microphone unavailable".into()),
         ]
+    }
+
+    /// A new session was created (a reconnect). Live stays on, unless the
+    /// voice now stays on this computer (`voice_local` from the brain or
+    /// the settings): then it ends, with no live.stop (the new session
+    /// never started it). As AppState's connected handler on the Mac.
+    pub fn on_session(&mut self, voice_local: bool) -> Vec<LiveAction> {
+        if !self.on {
+            return Vec::new();
+        }
+        if voice_local {
+            self.on = false;
+            self.fps = None;
+            return vec![
+                LiveAction::StopMic,
+                LiveAction::FlushPlayback,
+                LiveAction::Fps(None),
+                LiveAction::Listening(false),
+                LiveAction::Error(REFUSED_LOCAL.into()),
+            ];
+        }
+        vec![LiveAction::Send(HostCommand::LiveStart {
+            provider: self.provider.clone(),
+            speak: self.speak,
+        })]
     }
 
     pub fn on_state(&mut self, s: &LiveState) -> Vec<LiveAction> {
@@ -234,6 +264,21 @@ mod tests {
             l.on_state(&state(false, None, None)),
             vec![LiveAction::FlushPlayback, LiveAction::Listening(false)]
         );
+    }
+
+    #[test]
+    fn a_reconnect_starts_live_again_unless_the_voice_stays_local() {
+        let mut l = LiveController::new();
+        assert!(l.on_session(false).is_empty());
+        l.start("gemini", true, false).unwrap();
+        let a = l.on_session(false);
+        assert!(
+            matches!(&a[..], [LiveAction::Send(HostCommand::LiveStart { provider: Some(p), speak: true })] if p == "gemini")
+        );
+        let a = l.on_session(true);
+        assert!(a.contains(&LiveAction::StopMic));
+        assert!(!a.iter().any(|x| matches!(x, LiveAction::Send(_))));
+        assert!(!l.is_on());
     }
 
     #[test]
