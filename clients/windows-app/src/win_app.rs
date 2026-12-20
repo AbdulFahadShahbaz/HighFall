@@ -112,6 +112,8 @@ enum Later {
         x: i32,
         y: i32,
     },
+    /// Reload an open History window (it reads the task book back).
+    RefreshHistory,
 }
 
 struct App {
@@ -146,6 +148,10 @@ struct App {
     taskbar_created: u32,
     dark: bool,
     quitting: bool,
+    /// Seconds since start (the slow timer), for retries.
+    slow_ticks: u64,
+    /// The tray menu is open (it holds the tray).
+    menu_open: bool,
 }
 
 thread_local! {
@@ -288,6 +294,9 @@ impl App {
             OverlayPrefs::from_settings(&store.settings()),
         )
         .ok();
+        if let Some(o) = overlay.as_ref() {
+            share_look(o, &store.settings());
+        }
         let shared = overlay.as_ref().map(|o| o.shared());
 
         // Key edges from the hook thread: a channel send and a wake only.
@@ -399,6 +408,8 @@ impl App {
             taskbar_created: tray::taskbar_created_message(),
             dark,
             quitting: false,
+            slow_ticks: 0,
+            menu_open: false,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -503,6 +514,7 @@ impl App {
         sync_model(&mut self.model, new);
         if let Some(o) = self.overlay.as_mut() {
             o.set_style(&OverlayPrefs::from_settings(new));
+            share_look(o, new);
         }
         self.apply_visibility(new);
         let speech = old.voice_on != new.voice_on
@@ -599,11 +611,11 @@ impl App {
                 }
                 let _ = self.book.save();
                 self.refresh_recent();
-                pages::refresh_history();
+                self.later_once(Later::RefreshHistory);
             }
             HostEvent::Clock(c) => {
                 self.book.on_clock(c);
-                pages::refresh_history();
+                self.later_once(Later::RefreshHistory);
             }
             HostEvent::Style(st) => match app::apply_style(&s, st) {
                 Ok(new) => {
@@ -644,18 +656,14 @@ impl App {
         let task = self.model.task_running();
         let confirm = self.model.confirm.is_some();
         while let Ok(e) = self.keys_rx.try_recv() {
-            if confirm && let KeyEdge::Down { vk, injected, .. } = e {
-                if vk == 0x0D {
-                    if let Some(o) = self.overlay.as_mut() {
-                        o.answer_key(true, injected);
-                    }
-                    continue;
-                }
-                if vk == 0x1B
-                    && let Some(o) = self.overlay.as_mut()
-                {
-                    o.answer_key(false, injected);
-                }
+            // The hook hears keys typed in every app: only Esc answers the
+            // pill (no), never Return (Mac BuddyViews).
+            if confirm
+                && let KeyEdge::Down { vk, injected, .. } = e
+                && let Some(approve) = app::confirm_key(vk)
+                && let Some(o) = self.overlay.as_mut()
+            {
+                o.answer_key(approve, injected);
             }
             for a in self.router.on_edge(e, task) {
                 self.run(app::on_shell(a));
@@ -708,8 +716,10 @@ impl App {
         let s = self.settings();
         for a in actions {
             if a == crate::shell::command_box::CommandAction::MicToggled {
-                let on = !self.voice.listening();
-                self.run(vec![Do::Talk(on)]);
+                // One click is a whole press: never latched (talk.rs toggle).
+                if let Err(e) = self.voice.toggle_talk(cursor()) {
+                    self.notice(&e);
+                }
                 continue;
             }
             if a == crate::shell::command_box::CommandAction::Dismiss {
@@ -729,6 +739,10 @@ impl App {
     /// Every second: the elevated-window notice in Drive, the speaker's
     /// health for voice.out.
     fn on_slow_tick(&mut self) {
+        self.slow_ticks = self.slow_ticks.wrapping_add(1);
+        if self.tray.is_none() && self.slow_ticks % 5 == 0 {
+            self.ensure_tray();
+        }
         if app::session_mode(&self.settings()) == Mode::Drive && self.session.is_some() {
             // SAFETY: a plain read of the foreground window.
             let fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -779,6 +793,7 @@ impl App {
                         o.user_clear();
                     }
                 }
+                Do::StopSpeech => self.voice.hush(),
                 Do::ToggleBox => self.toggle_box(),
                 Do::UserStopped => self.model.user_stopped(now()),
                 Do::AcceptOffer => {
@@ -803,6 +818,26 @@ impl App {
         }
         if !self.later.is_empty() {
             wake(self.hwnd.0 as isize, WM_APP_LATER);
+        }
+    }
+
+    /// Queue `l` (once) for when the app state is released.
+    fn later_once(&mut self, l: Later) {
+        let dup = matches!(l, Later::RefreshHistory) && self.later.iter().any(|x| matches!(x, Later::RefreshHistory));
+        if !dup {
+            self.later.push_back(l);
+        }
+        wake(self.hwnd.0 as isize, WM_APP_LATER);
+    }
+
+    /// Adds the tray icon when it is missing (a failed first add).
+    fn ensure_tray(&mut self) {
+        // The menu holds the tray while it is open.
+        if self.tray.is_none() && !self.quitting && !self.menu_open {
+            self.tray = Tray::create(self.hwnd, self.model.tray_state(), self.dark).ok();
+            if self.tray.is_some() {
+                self.refresh();
+            }
         }
     }
 
@@ -939,6 +974,12 @@ fn recipients_for(info: &SessionInfo, url: Option<&str>) -> (Vec<String>, String
     (who, line)
 }
 
+/// The look the gate checks `style` lines against (their contrast).
+fn share_look(o: &Overlay, s: &AppSettings) {
+    use crate::pages::settings_panes::style_color;
+    o.shared().set_look(&style_color(s, "text"), &style_color(s, "background"));
+}
+
 fn draw_gate(shared: Arc<DrawShared>, sink: SharedSink) -> DrawGate {
     DrawGate::new(shared, Box::new(sink), Box::new(SystemClock))
         .with_pointer(Box::new(crate::overlay::window::cursor_pos))
@@ -1061,13 +1102,22 @@ fn run_later(l: Later) {
             let _ = pages::open_onboarding(hwnd, host, restart);
         }
         Later::Consent(q) => ask_consent(hwnd, q),
+        Later::RefreshHistory => pages::refresh_history(),
         Later::Menu { x, y } => {
-            let Some(tray) = with_app(|a| a.tray.take()).flatten() else {
+            let Some(tray) = with_app(|a| {
+                let t = a.tray.take();
+                a.menu_open = t.is_some();
+                t
+            })
+            .flatten() else {
                 return;
             };
             let items = tray::menu(Some(("Check for updates\u{2026}", true)), None);
             let picked = tray.show_menu(&items, x, y);
-            with_app(|a| a.tray = Some(tray));
+            with_app(|a| {
+                a.tray = Some(tray);
+                a.menu_open = false;
+            });
             match picked {
                 Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
                 Some(tray::ID_QUIT) => run_later(Later::Do(Do::Quit)),
@@ -1146,7 +1196,7 @@ fn open_history(hwnd: Option<HWND>) {
     let see = with_app(|a| a.settings().see_freefall).unwrap_or(false);
     let offset = utc_offset_min();
     let cb = HistoryCallbacks {
-        tasks: Box::new(|| with_app(|a| app::history_tasks(&a.book)).unwrap_or_default()),
+        tasks: Box::new(|| with_app(|a| app::history_tasks(&a.book))),
         replay: Box::new(|c| {
             with_app(|a| {
                 let s = a.settings();
@@ -1542,10 +1592,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
         }
         m if with_app(|a| a.taskbar_created == m).unwrap_or(false) => {
-            with_app(|a| {
-                if let Some(t) = a.tray.as_mut() {
-                    t.readd();
-                }
+            with_app(|a| match a.tray.as_mut() {
+                Some(t) => t.readd(),
+                // The first add failed (Explorer was not ready at sign-in).
+                None => a.ensure_tray(),
             });
         }
         // SAFETY: the default handling for everything else.

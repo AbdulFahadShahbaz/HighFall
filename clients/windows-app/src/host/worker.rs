@@ -139,6 +139,16 @@ fn point(p: Option<(f64, f64)>) -> Option<Point> {
     p.map(|(x, y)| Point { x, y })
 }
 
+/// A new request after a stop (Esc twice, Stop): the session may capture
+/// and act again, and the next stop is said again.
+fn resume_after_stop<T: freefall_client_core::transport::Transport>(l: &mut Live<T>) {
+    if l.client.stopped() {
+        l.client.resume();
+        l.stop_said = false;
+        l.takeover_said = false;
+    }
+}
+
 /// Frame pixels of the frame `m` describes to global pixels.
 fn frame_to_global(m: &Mapping, x: f64, y: f64) -> (f64, f64) {
     let sx = m.region[2] / m.frame[0].max(1) as f64;
@@ -385,15 +395,17 @@ impl<F: SessionFactory> Worker<F> {
                     return;
                 }
                 if let Some(l) = self.live.as_mut() {
-                    if l.client.stopped() {
-                        l.client.resume();
-                        l.stop_said = false;
-                    }
+                    resume_after_stop(l);
                     l.task_active = true;
                 }
                 self.with_client(|c| c.audio_end(point(p)));
             }
             HostCommand::LiveStart { provider, speak } => {
+                // Live after a stop: the user asked again, so frames and
+                // commands flow again (Mac `startLive` clears `stopped`).
+                if let Some(l) = self.live.as_mut() {
+                    resume_after_stop(l);
+                }
                 self.with_client(|c| c.live_start(provider.as_deref(), speak));
             }
             HostCommand::LiveStop => {
@@ -409,6 +421,11 @@ impl<F: SessionFactory> Worker<F> {
                 self.send_memory();
             }
             HostCommand::InsertAnswer(text) => {
+                // Insert after a stop is a new request (Mac `insertAnswer`
+                // calls `resumeInput`).
+                if let Some(l) = self.live.as_mut() {
+                    resume_after_stop(l);
+                }
                 self.with_client(|c| c.insert_answer(&text));
             }
             HostCommand::DrawEvent { kind, ids, by_user } => match draw_event(&kind, ids, by_user) {
@@ -436,12 +453,8 @@ impl<F: SessionFactory> Worker<F> {
 
     fn send_text(&mut self, text: &str, flags: InputFlags) {
         let Some(l) = self.live.as_mut() else { return };
-        if l.client.stopped() {
-            // New text after a stop: the next task may act again.
-            l.client.resume();
-            l.stop_said = false;
-            l.takeover_said = false;
-        }
+        // New text after a stop: the next task may act again.
+        resume_after_stop(l);
         match l.client.send_input(text, flags) {
             Ok(()) => l.task_active = true,
             Err(e) if e.contains("never go together") => self.post(HostEvent::Error {
@@ -1465,6 +1478,57 @@ mod tests {
         r.clock.advance(150);
         r.ticks(1);
         assert!(b.drain().iter().any(|(k, _)| k == "media"));
+    }
+
+    /// Opens a session, stops it, and returns the brain and a frame seq.
+    fn stopped(r: &mut Rig) -> (Brain, u64) {
+        let (mut b, _) = r.open(spec());
+        b.expect(ev::MEMORY_SET);
+        r.ticks(1);
+        let seq = b
+            .drain()
+            .iter()
+            .find(|(k, _)| k == ev::FRAME_META)
+            .map(|(_, d)| d["seq"].as_u64().unwrap())
+            .unwrap();
+        r.w.handle(HostCommand::Stop);
+        b.expect(ev::INPUT_NACK);
+        r.events();
+        (b, seq)
+    }
+
+    #[test]
+    fn insert_after_a_stop_runs_again() {
+        let mut r = Rig::new("insert-stop", true);
+        let (mut b, seq) = stopped(&mut r);
+        r.w.handle(HostCommand::InsertAnswer("hello".into()));
+        assert_eq!(b.expect(ev::ANSWER_INSERT)["text"], "hello");
+        // The brain runs the insert as a command: it is not refused.
+        b.say(
+            ev::COMMANDS,
+            json!({"cmds": [{"cmd_id": "c1", "line": "click 5 5", "frame_seq": seq}]}),
+        );
+        r.ticks(2);
+        let results = b.expect(ev::COMMAND_RESULTS);
+        assert_eq!(results["results"][0]["ok"], true, "{results}");
+        assert!(!results.to_string().contains("stopped by the user"));
+    }
+
+    #[test]
+    fn live_after_a_stop_sends_frames_again() {
+        let mut r = Rig::new("live-stop", true);
+        let (mut b, _) = stopped(&mut r);
+        r.clock.advance(5000);
+        r.ticks(1);
+        assert!(!b.drain().iter().any(|(k, _)| k == "media"), "no frame while stopped");
+        r.w.handle(HostCommand::LiveStart {
+            provider: Some("gemini-live".into()),
+            speak: true,
+        });
+        assert_eq!(b.expect(ev::LIVE_START)["provider"], "gemini-live");
+        r.clock.advance(5000);
+        r.ticks(1);
+        assert!(b.drain().iter().any(|(k, _)| k == "media"), "frames flow again");
     }
 
     #[test]

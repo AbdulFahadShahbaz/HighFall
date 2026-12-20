@@ -125,6 +125,17 @@ pub trait PagesHost {
     }
 }
 
+/// The top-left corner of a `w` x `h` window centred on `area` (left, top,
+/// right, bottom) and kept inside `work` (a window larger than the work
+/// area keeps its top-left corner in it).
+pub fn centre_in(area: (i32, i32, i32, i32), work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
+    let x = area.0 + ((area.2 - area.0) - w) / 2;
+    let y = area.1 + ((area.3 - area.1) - h) / 2;
+    let x = x.min(work.2 - w).max(work.0);
+    let y = y.min(work.3 - h).max(work.1);
+    (x, y)
+}
+
 /// Win32 helpers the pages share: one window class, a modal loop, user32
 /// controls laid out in DIPs, and a small GDI painter.
 #[cfg(windows)]
@@ -132,6 +143,7 @@ pub(crate) mod win {
     use std::any::Any;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
@@ -270,14 +282,20 @@ pub(crate) mod win {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            let slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Slot;
-            if slot.is_null() {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Slot;
+            if raw.is_null() {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
+            // This message holds its own reference: a window destroyed
+            // while one of its page's methods runs (a nested modal loop,
+            // Quit from the tray meanwhile) frees the page only when that
+            // method has returned, never under it.
+            Rc::increment_strong_count(raw);
+            let slot: Rc<Slot> = Rc::from_raw(raw);
             match msg {
                 WM_COMMAND => {
                     let (id, code) = ((wp.0 & 0xFFFF) as u16, ((wp.0 >> 16) & 0xFFFF) as u16);
-                    if let Ok(mut p) = (*slot).try_borrow_mut() {
+                    if let Ok(mut p) = slot.try_borrow_mut() {
                         p.command(hwnd, id, code);
                     }
                     LRESULT(0)
@@ -285,7 +303,7 @@ pub(crate) mod win {
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    if let Ok(mut p) = (*slot).try_borrow_mut() {
+                    if let Ok(mut p) = slot.try_borrow_mut() {
                         p.paint(hwnd, hdc);
                     }
                     let _ = EndPaint(hwnd, &ps);
@@ -293,13 +311,13 @@ pub(crate) mod win {
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    if let Ok(mut p) = (*slot).try_borrow_mut() {
+                    if let Ok(mut p) = slot.try_borrow_mut() {
                         p.wheel(hwnd, delta);
                     }
                     LRESULT(0)
                 }
                 WM_TIMER => {
-                    if let Ok(mut p) = (*slot).try_borrow_mut() {
+                    if let Ok(mut p) = slot.try_borrow_mut() {
                         p.timer(hwnd, wp.0);
                     }
                     LRESULT(0)
@@ -310,7 +328,7 @@ pub(crate) mod win {
                     LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
                 }
                 WM_CLOSE => {
-                    let ok = (*slot).try_borrow_mut().map(|mut p| p.closing(hwnd)).unwrap_or(false);
+                    let ok = slot.try_borrow_mut().map(|mut p| p.closing(hwnd)).unwrap_or(false);
                     if ok {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -320,11 +338,12 @@ pub(crate) mod win {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     OPEN_PAGES.with(|o| o.borrow_mut().retain(|h| *h != hwnd.0 as isize));
                     freefall_windows::own_windows::unregister(hwnd.0 as isize);
-                    let boxed = Box::from_raw(slot as *mut Slot);
-                    if let Ok(mut p) = boxed.try_borrow_mut() {
+                    // The window's own reference goes; the page is freed
+                    // when the last message using it returns.
+                    drop(Rc::from_raw(raw));
+                    if let Ok(mut p) = slot.try_borrow_mut() {
                         p.destroyed();
                     }
-                    drop(boxed);
                     DefWindowProcW(hwnd, msg, wp, lp)
                 }
                 _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -563,11 +582,17 @@ pub(crate) mod win {
 
     /// Runs `f` on the page of `hwnd` if it is a `T`.
     pub fn with_page<T: Page>(hwnd: HWND, f: impl FnOnce(&mut T)) {
-        let slot = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
-        if slot.is_null() {
+        let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
+        if raw.is_null() {
             return;
         }
-        if let Ok(mut p) = unsafe { &*slot }.try_borrow_mut() {
+        // SAFETY: `raw` came from Rc::into_raw in open_window and the
+        // window still holds that reference; this call holds its own.
+        let slot: Rc<Slot> = unsafe {
+            Rc::increment_strong_count(raw);
+            Rc::from_raw(raw)
+        };
+        if let Ok(mut p) = slot.try_borrow_mut() {
             let any: &mut dyn Any = &mut **p;
             if let Some(t) = any.downcast_mut::<T>() {
                 f(t);
@@ -602,7 +627,7 @@ pub(crate) mod win {
         build: &mut dyn FnMut(HWND, &Form),
     ) -> Result<HWND, String> {
         register()?;
-        let slot: *mut Slot = Box::into_raw(Box::new(RefCell::new(page)));
+        let slot: *const Slot = Rc::into_raw(Rc::new(RefCell::new(page)));
         let t = wide(title);
         let style = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
         let hwnd = match unsafe {
@@ -618,13 +643,13 @@ pub(crate) mod win {
                 parent,
                 None,
                 None,
-                Some(slot.cast_const().cast()),
+                Some(slot.cast()),
             )
         } {
             Ok(h) => h,
             Err(e) => {
                 // WM_NCCREATE never stored it: free it here.
-                drop(unsafe { Box::from_raw(slot) });
+                drop(unsafe { Rc::from_raw(slot) });
                 return Err(format!("could not open {title}: {e}"));
             }
         };
@@ -645,22 +670,62 @@ pub(crate) mod win {
         };
         let _ = unsafe { AdjustWindowRectEx(&mut r, style, false, WS_EX_CONTROLPARENT) };
         let (ow, oh) = (r.right - r.left, r.bottom - r.top);
-        let mut area = RECT {
-            left: 0,
-            top: 0,
-            right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
-            bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
-        };
-        if let Some(p) = parent {
-            let _ = unsafe { GetWindowRect(p, &mut area) };
-        }
-        let x = area.left + ((area.right - area.left) - ow) / 2;
-        let y = (area.top + ((area.bottom - area.top) - oh) / 2).max(0);
+        let (x, y) = place_window(parent, ow, oh);
         let _ = unsafe { SetWindowPos(hwnd, None, x, y, ow, oh, SWP_NOZORDER) };
         build(hwnd, &form);
         let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         let _ = unsafe { SetForegroundWindow(hwnd) };
         Ok(hwnd)
+    }
+
+    /// Where a window of `ow` x `oh` pixels opens: centred on a visible
+    /// parent with a real size, else on the work area of the monitor the
+    /// cursor is on (the app's own window is hidden and 0 x 0), and kept
+    /// inside that monitor's work area.
+    fn place_window(parent: Option<HWND>, ow: i32, oh: i32) -> (i32, i32) {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        };
+        let mut parent_rect = None;
+        if let Some(p) = parent {
+            let mut pr = RECT::default();
+            let shown = unsafe { IsWindowVisible(p) }.as_bool();
+            if shown && unsafe { GetWindowRect(p, &mut pr) }.is_ok() {
+                parent_rect = Some(pr);
+            }
+        }
+        let parent_rect = parent_rect.filter(|r| r.right - r.left > 0 && r.bottom - r.top > 0);
+        let monitor = match (parent_rect, parent) {
+            (Some(_), Some(p)) => unsafe { MonitorFromWindow(p, MONITOR_DEFAULTTONEAREST) },
+            _ => {
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+            }
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            info.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            }
+        };
+        let area = parent_rect.unwrap_or(work);
+        let r = super::centre_in(
+            (area.left, area.top, area.right, area.bottom),
+            (work.left, work.top, work.right, work.bottom),
+            ow,
+            oh,
+        );
+        (r.0, r.1)
     }
 
     /// [`open_window`] as a modal: the parent is disabled and a message loop
@@ -801,5 +866,25 @@ pub(crate) mod win {
             };
             self.draw(text, rect, rgb, bold, DT_RIGHT);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::centre_in;
+
+    #[test]
+    fn page_windows_open_on_screen() {
+        let work = (0, 0, 1920, 1040);
+        // The app's hidden 0 x 0 window is no parent: the work area is.
+        assert_eq!(centre_in(work, work, 800, 600), (560, 220));
+        // A parent near the left edge: kept inside, never half off screen.
+        assert_eq!(centre_in((-100, 10, 100, 210), work, 800, 600), (0, 0));
+        assert_eq!(centre_in((1900, 1000, 1920, 1040), work, 800, 600), (1120, 440));
+        // A monitor left of the primary one.
+        let left = (-1280, 0, 0, 984);
+        assert_eq!(centre_in(left, left, 600, 400), (-940, 292));
+        // Larger than the work area: the title bar stays reachable.
+        assert_eq!(centre_in(work, work, 2400, 1400), (0, 0));
     }
 }

@@ -154,9 +154,10 @@ def test_session_created_echoes_the_speed():
     asyncio.run(run())
 
 
-def test_the_gate_lets_a_style_line_through_like_a_drawing():
+def test_the_gate_lets_a_style_line_through_like_a_drawing(monkeypatch):
     from freefall.safety.gate import SafetyGate
 
+    as_brain_host(monkeypatch, "macos")
     gate = SafetyGate(decider=None, platform="macos")
     style, box = parse_line("style text=white"), parse_line("box 1 1 5 5")
     assert not gate.needs_risk_check(style) and not gate.needs_risk_check(box)

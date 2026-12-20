@@ -95,6 +95,21 @@ impl TalkController {
         self.since = None;
     }
 
+    /// The command box's mic button: one click is a whole press. It opens
+    /// the microphone when idle (or stops a running task) and ends the
+    /// recording when one runs. It never leaves the press latched, so the
+    /// next click and the next talk chord always work, whatever the last
+    /// press ended in (busy, a failed microphone, the cap, a stall).
+    pub fn toggle(&mut self, busy: bool, now_ms: u64, pointer: Option<(f64, f64)>) -> Vec<TalkAction> {
+        if self.since.is_some() {
+            return self.on(TalkInput::ChordUp { pointer }, busy, now_ms);
+        }
+        self.held = false;
+        let out = self.on(TalkInput::ChordDown, busy, now_ms);
+        self.held = false;
+        out
+    }
+
     pub fn on(&mut self, i: TalkInput, busy: bool, now_ms: u64) -> Vec<TalkAction> {
         match i {
             TalkInput::ChordDown => {
@@ -234,6 +249,30 @@ mod tests {
         assert!(matches!(a[1], TalkAction::Send(HostCommand::Stop)));
         assert!(!t.listening());
         assert!(t.on(TalkInput::ChordUp { pointer: None }, true, 10).is_empty());
+    }
+
+    #[test]
+    fn the_mic_button_never_stays_latched() {
+        let mut t = TalkController::new();
+        // A click while a task runs stops it...
+        let a = t.toggle(true, 0, None);
+        assert!(matches!(a[..], [TalkAction::StopSpeech, TalkAction::Send(HostCommand::Stop)]));
+        // ...and the next click, idle, records; the one after ends it.
+        assert_eq!(t.toggle(false, 10, None), vec![TalkAction::StopSpeech, TalkAction::StartMic]);
+        let a = t.toggle(false, 20, Some((1.0, 2.0)));
+        assert!(is_end(&a[1], Some((1.0, 2.0))));
+        // A microphone that failed: the next click tries again.
+        t.toggle(false, 30, None);
+        t.mic_failed();
+        assert_eq!(t.toggle(false, 40, None), vec![TalkAction::StopSpeech, TalkAction::StartMic]);
+        // The cap ended it: the next click and the talk chord still work.
+        assert_eq!(t.on(TalkInput::Tick, false, 40 + MAX_TALK_MS).len(), 2);
+        assert_eq!(t.toggle(false, MAX_TALK_MS + 50, None).len(), 2);
+        t.toggle(false, MAX_TALK_MS + 60, None);
+        assert_eq!(
+            t.on(TalkInput::ChordDown, false, MAX_TALK_MS + 70),
+            vec![TalkAction::StopSpeech, TalkAction::StartMic]
+        );
     }
 
     #[test]

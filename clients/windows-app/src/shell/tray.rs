@@ -51,9 +51,13 @@ pub fn decode_callback(wparam: usize, lparam: isize) -> TrayClick {
     }
     let x = (wparam & 0xFFFF) as u16 as i16 as i32;
     let y = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    // With NOTIFYICON_VERSION_4 one left click sends WM_LBUTTONDOWN,
+    // WM_LBUTTONUP and then NIN_SELECT, and one right click WM_RBUTTONUP
+    // and then WM_CONTEXTMENU: only the version-4 events count, so one
+    // click toggles the box once.
     match event {
-        NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => TrayClick::Toggle,
-        WM_CONTEXTMENU | WM_RBUTTONUP => TrayClick::Menu { x, y },
+        NIN_SELECT | NIN_KEYSELECT => TrayClick::Toggle,
+        WM_CONTEXTMENU => TrayClick::Menu { x, y },
         NIN_BALLOONUSERCLICK => TrayClick::Balloon,
         _ => TrayClick::None,
     }
@@ -362,6 +366,9 @@ mod tests {
             TrayClick::Balloon
         );
         assert_eq!(decode_callback(0, lp(0x0200, TRAY_ID)), TrayClick::None);
+        // The legacy mouse messages that come with the version-4 events.
+        assert_eq!(decode_callback(0, lp(WM_LBUTTONUP, TRAY_ID)), TrayClick::None);
+        assert_eq!(decode_callback(wp, lp(WM_RBUTTONUP, TRAY_ID)), TrayClick::None);
         assert_eq!(decode_callback(0, lp(NIN_SELECT, 7)), TrayClick::None);
     }
 

@@ -69,6 +69,19 @@ pub struct OverlayPrefs {
     pub background_color: Option<Rgba>,
     /// The confirmation countdown setting, seconds (1-10).
     pub countdown_s: u32,
+    /// overlayStyle.size as a factor on the pill, bubble, labels and the
+    /// companion ([`size_factor`]).
+    pub size_factor: f64,
+}
+
+/// The factor of an overlay size (Settings > Companion colours: Size, or a
+/// `style size=` line): small 0.85, normal 1, large 1.25.
+pub fn size_factor(size: &str) -> f64 {
+    match size {
+        "small" => 0.85,
+        "large" => 1.25,
+        _ => 1.0,
+    }
 }
 
 impl Default for OverlayPrefs {
@@ -86,6 +99,7 @@ impl Default for OverlayPrefs {
             text_color: None,
             background_color: None,
             countdown_s: 3,
+            size_factor: 1.0,
         }
     }
 }
@@ -122,6 +136,12 @@ impl OverlayPrefs {
             background_color: colour(BACKGROUND_COLOR_KEY),
             dark: s.extra.get(DARK_KEY).and_then(Value::as_bool).unwrap_or(false),
             countdown_s: s.countdown.clamp(confirm_logic::MIN_S, confirm_logic::MAX_S),
+            size_factor: s
+                .extra
+                .get(crate::pages::settings_panes::STYLE_KEY)
+                .and_then(|v| v.get("size"))
+                .and_then(Value::as_str)
+                .map_or(1.0, size_factor),
             ..OverlayPrefs::default()
         }
     }
@@ -897,7 +917,8 @@ mod win {
         fn paint_companion(&mut self, f: &CoreFrame, cursor: (f64, f64)) {
             let prefs = self.core.prefs().clone();
             let tip = f.buddy.tip;
-            let scale = window::scale_at(tip);
+            // The monitor's DPI times the size the user (or a style line) chose.
+            let scale = window::scale_at(tip) * prefs.size_factor;
             self.core.buddy.dpi_scale = scale;
             let mons: Vec<MonitorInfo> = self.layers.iter().map(|l| l.mon).collect();
             let screen = monitor_of(&mons, tip);
@@ -1162,6 +1183,20 @@ mod tests {
         let pal = p.palette();
         assert_eq!(pal.surface, Rgba::hex(0));
         assert_eq!(pal.text, Rgba::hex(0x102030));
+        assert_eq!(p.size_factor, 1.0);
+    }
+
+    #[test]
+    fn the_overlay_size_scales_the_pill_and_companion() {
+        let mut s = AppSettings::default();
+        s.extra.insert(
+            crate::pages::settings_panes::STYLE_KEY.into(),
+            serde_json::json!({"size": "large"}),
+        );
+        assert_eq!(OverlayPrefs::from_settings(&s).size_factor, 1.25);
+        assert_eq!(size_factor("small"), 0.85);
+        assert_eq!(size_factor("normal"), 1.0);
+        assert_eq!(size_factor("huge"), 1.0);
     }
 
     #[test]

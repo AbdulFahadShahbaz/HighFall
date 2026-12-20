@@ -319,8 +319,9 @@ pub type CopyText = Box<dyn Fn(&str) -> Result<(), String>>;
 
 /// What History needs from the app.
 pub struct HistoryCallbacks {
-    /// The tasks now (read again on Refresh and after a replay).
-    pub tasks: Box<dyn Fn() -> Vec<HistoryTask>>,
+    /// The tasks now (read again on Refresh and after a replay); None
+    /// when the app cannot answer now, so the list shown stays.
+    pub tasks: Box<dyn Fn() -> Option<Vec<HistoryTask>>>,
     /// Replay in Dry-run: switch to Dry-run and send [`replay_command`].
     pub replay: Box<dyn Fn(HostCommand)>,
     /// Copy text to the clipboard (P3 `copy_text`).
@@ -384,7 +385,9 @@ mod win {
         }
 
         fn reload(&mut self, hwnd: HWND) {
-            self.tasks = (self.cb.tasks)();
+            if let Some(tasks) = (self.cb.tasks)() {
+                self.tasks = tasks;
+            }
             let now = (self.cb.now_ms)();
             let rows = list_rows(&self.visible(), now, self.cb.utc_offset_min);
             let list = w::item(hwnd, ID_LIST);

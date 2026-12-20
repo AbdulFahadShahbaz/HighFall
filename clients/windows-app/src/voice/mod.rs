@@ -218,6 +218,14 @@ impl Voice {
         self.run_talk(actions)
     }
 
+    /// The command box's mic button (a whole press per click, never
+    /// latched; see [`TalkController::toggle`]). `pointer`: the cursor now.
+    pub fn toggle_talk(&mut self, pointer: Option<(f64, f64)>) -> Result<(), String> {
+        let now = self.clock.now_ms();
+        let actions = self.talk.toggle(self.busy, now, pointer);
+        self.run_talk(actions)
+    }
+
     /// Call about every 100 ms: the 120 s cap and the stall watch.
     pub fn tick(&mut self) {
         let now = self.clock.now_ms();

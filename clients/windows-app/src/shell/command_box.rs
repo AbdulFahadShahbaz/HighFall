@@ -684,6 +684,9 @@ mod win {
                 )
                 .map_err(|e| e.to_string())?
             };
+            // F25: Drive never clicks the box (hidden from capture, the
+            // model cannot see it and might plan a click on that spot).
+            freefall_windows::own_windows::register(hwnd.0 as isize, false);
             let _ = ui_kit::exclude_from_capture(hwnd, see_freefall);
             ui_kit::round_corners(hwnd);
             let dpi = ui_kit::dpi(hwnd);
@@ -1331,6 +1334,7 @@ mod win {
                     LRESULT(0)
                 }
                 WM_NCDESTROY => {
+                    freefall_windows::own_windows::unregister(hwnd.0 as isize);
                     let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shared;
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     if !p.is_null() {

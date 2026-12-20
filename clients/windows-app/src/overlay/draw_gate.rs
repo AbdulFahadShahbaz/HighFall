@@ -42,6 +42,10 @@ pub struct DrawShared {
     /// Keys of the gate's drawings, unique for the store's lifetime (every
     /// gate made for this store, across reconnects).
     seq: AtomicU64,
+    /// The overlay's text and background colour names now (None: the
+    /// defaults), so a `style` line is checked for contrast before it is
+    /// acknowledged.
+    look: Mutex<Option<(String, String)>>,
 }
 
 impl DrawShared {
@@ -60,6 +64,21 @@ impl DrawShared {
 
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
+    }
+
+    /// The UI applied this look (settings overlayStyle text, background).
+    pub fn set_look(&self, text: &str, background: &str) {
+        *self.look.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), background.to_string()));
+    }
+
+    /// The text and background colour names now.
+    pub fn look(&self) -> (String, String) {
+        self.look.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| {
+            (
+                crate::pages::settings_panes::DEFAULT_TEXT.to_string(),
+                crate::pages::settings_panes::DEFAULT_BACKGROUND.to_string(),
+            )
+        })
     }
 
     pub fn next_key(&self) -> String {
@@ -734,6 +753,20 @@ pub fn parse_style(line: &str) -> Result<OverlayStyle, String> {
     Ok(st)
 }
 
+/// Ok when `text` on `background` reads well enough (the Settings pane's
+/// WCAG floor); else `bad_command` with the reason.
+pub fn readable(text: &str, background: &str) -> Result<(), String> {
+    use crate::pages::settings_panes::{MIN_CONTRAST, contrast, rgb};
+    let ratio = contrast(rgb(text), rgb(background));
+    if ratio < MIN_CONTRAST {
+        return Err(format!(
+            "bad_command: {text} on {background} is hard to read (contrast {ratio:.1}:1, at least \
+             {MIN_CONTRAST}:1 needed); the look stays as it was"
+        ));
+    }
+    Ok(())
+}
+
 impl CoreOverlay for DrawGate {
     fn line(
         &mut self,
@@ -765,6 +798,15 @@ impl CoreOverlay for DrawGate {
         // The overlay's look: never a drawing, so not refused while paused.
         if verb == "style" {
             let style = parse_style(line)?;
+            // Colours hard to read together are refused here, so the
+            // brain hears it (x-style: bad_command with the reason).
+            if style.text.is_some() || style.background.is_some() {
+                let (text, background) = self.shared.look();
+                let text = style.text.clone().unwrap_or(text);
+                let background = style.background.clone().unwrap_or(background);
+                readable(&text, &background)?;
+                self.shared.set_look(&text, &background);
+            }
             self.sink.post(HostEvent::Style(style));
             return Ok("overlay");
         }
@@ -798,6 +840,25 @@ mod tests {
         assert!(parse_style("style text=chartreuse").is_err());
         assert!(parse_style("style font=big").is_err());
         assert!(parse_style("style white").is_err());
+    }
+
+    #[test]
+    fn a_style_line_hard_to_read_is_refused_before_the_ack() {
+        let (mut g, rx, shared) = gate();
+        let m = mapping();
+        let r = g.line("style", "style text=yellow background=white", &m, None, Mode::DryRun);
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("bad_command:") && e.contains("hard to read")), "{r:?}");
+        assert!(rx.try_recv().is_err(), "nothing changes on screen");
+        // One colour alone merges with the look now: white text on the
+        // default indigo is fine, then a yellow background under it is not.
+        assert_eq!(
+            g.line("style", "style background=black", &m, None, Mode::DryRun),
+            Ok("overlay")
+        );
+        assert_eq!(shared.look(), ("white".to_string(), "black".to_string()));
+        shared.set_look("black", "white");
+        assert!(g.line("style", "style text=yellow", &m, None, Mode::DryRun).is_err());
+        assert_eq!(g.line("style", "style size=large", &m, None, Mode::DryRun), Ok("overlay"));
     }
 
     #[test]

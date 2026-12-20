@@ -199,8 +199,12 @@ pub enum Do {
     Retry,
     /// Push to talk: open (true) or close (false) the microphone.
     Talk(bool),
-    /// Stop speaking, clear the ink.
+    /// Esc: stop speaking and clear every drawing (the brain hears
+    /// `cleared` by the user; protocol x-draw.user).
     Hush,
+    /// Only stop speaking (the talk chord, a stop): drawings stay, as on
+    /// the Mac (`startListening` calls only `stopSpeaking`).
+    StopSpeech,
     ToggleBox,
     /// The user stopped: the model shows it, speech stops.
     UserStopped,
@@ -275,12 +279,21 @@ pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
     }
 }
 
+/// A key edge from the low-level hook while the confirmation pill is up:
+/// Some(false) for Esc (a no). Never a yes: the hook hears keys typed in
+/// every app, so a Return meant for a chat or an editor must not approve
+/// (Mac BuddyViews has no Return shortcut on the pill). A yes is a click.
+pub fn confirm_key(vk: u32) -> Option<bool> {
+    const VK_ESCAPE: u32 = 0x1B;
+    (vk == VK_ESCAPE).then_some(false)
+}
+
 /// The shortcuts' and the hook's actions.
 pub fn on_shell(a: ShellAction) -> Vec<Do> {
     match a {
         ShellAction::ToggleBox => vec![Do::ToggleBox],
-        ShellAction::StopTask => vec![Do::Host(HostCommand::Stop), Do::Hush, Do::UserStopped],
-        ShellAction::TalkBegin => vec![Do::Hush, Do::Talk(true)],
+        ShellAction::StopTask => vec![Do::Host(HostCommand::Stop), Do::StopSpeech, Do::UserStopped],
+        ShellAction::TalkBegin => vec![Do::StopSpeech, Do::Talk(true)],
         ShellAction::TalkEnd => vec![Do::Talk(false)],
         ShellAction::Hush => vec![Do::Hush],
     }
@@ -615,11 +628,20 @@ mod tests {
     fn shortcuts_stop_talk_and_hush() {
         assert_eq!(
             on_shell(ShellAction::StopTask),
-            vec![Do::Host(HostCommand::Stop), Do::Hush, Do::UserStopped]
+            vec![Do::Host(HostCommand::Stop), Do::StopSpeech, Do::UserStopped]
         );
-        assert_eq!(on_shell(ShellAction::TalkBegin), vec![Do::Hush, Do::Talk(true)]);
+        // Talking about a drawing keeps it; only Esc clears them.
+        assert_eq!(on_shell(ShellAction::TalkBegin), vec![Do::StopSpeech, Do::Talk(true)]);
+        assert_eq!(on_shell(ShellAction::Hush), vec![Do::Hush]);
         assert_eq!(on_shell(ShellAction::TalkEnd), vec![Do::Talk(false)]);
         assert_eq!(on_shell(ShellAction::ToggleBox), vec![Do::ToggleBox]);
+    }
+
+    #[test]
+    fn return_never_approves_the_pill_from_the_hook() {
+        assert_eq!(confirm_key(0x0D), None, "Return typed in another app");
+        assert_eq!(confirm_key(0x1B), Some(false));
+        assert!((0..=0xFE).filter_map(confirm_key).all(|a| !a), "no key approves");
     }
 
     #[test]
