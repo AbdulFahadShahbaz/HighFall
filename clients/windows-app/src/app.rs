@@ -428,7 +428,12 @@ mod tests {
         s.mode = Mode::Background;
         assert_eq!(capture_choice(&s), None, "Background needs an app");
         s.private_app = "notepad.exe".into();
-        assert_eq!(capture_choice(&s), Some(CaptureChoice::App { exe: "notepad.exe".into() }));
+        assert_eq!(
+            capture_choice(&s),
+            Some(CaptureChoice::App {
+                exe: "notepad.exe".into()
+            })
+        );
         s.mode = Mode::DryRun;
         s.capture_mode = "screen".into();
         s.display = 0;
@@ -469,7 +474,14 @@ mod tests {
             settings_panes::STYLE_KEY.into(),
             json!({"text": "white", "background": "navy", "size": ""}),
         );
-        let spec = session_spec(&s, "ws://b", Some("tok".into()), features(true, false), Some("m".into())).unwrap();
+        let spec = session_spec(
+            &s,
+            "ws://b",
+            Some("tok".into()),
+            features(true, false),
+            Some("m".into()),
+        )
+        .unwrap();
         assert_eq!(spec.capture, CaptureChoice::WholeScreen { display: 2 });
         assert_eq!(spec.confirm_cap_s, 10);
         assert!(spec.include_own_windows && spec.confirmations && spec.app_notes);
@@ -498,7 +510,10 @@ mod tests {
             json!({"text": "x".repeat(40), "background": "navy", "size": "huge", "font": "serif"}),
         );
         s.cursor_speed = "2.5".into();
-        assert_eq!(overlay_style(&s), json!({"background": "navy", "pointer_speed": "normal"}));
+        assert_eq!(
+            overlay_style(&s),
+            json!({"background": "navy", "pointer_speed": "normal"})
+        );
     }
 
     #[test]
@@ -536,8 +551,15 @@ mod tests {
         assert!(b.key_accounts.contains(&"OPENAI_API_KEY".to_string()));
         assert!(b.key_accounts.contains(&"GEMINI_API_KEY".to_string()));
         s.provider.clear();
-        assert_eq!(brain_spec(&s).app_provider, None, "no model chosen yet: the brain's own");
-        assert_eq!(change_for_brain(SettingsChange::Restart, false), SettingsChange::Reconnect);
+        assert_eq!(
+            brain_spec(&s).app_provider,
+            None,
+            "no model chosen yet: the brain's own"
+        );
+        assert_eq!(
+            change_for_brain(SettingsChange::Restart, false),
+            SettingsChange::Reconnect
+        );
         assert_eq!(change_for_brain(SettingsChange::Restart, true), SettingsChange::Restart);
     }
 
@@ -555,15 +577,24 @@ mod tests {
         ));
         assert!(matches!(
             &on_command(CommandAction::SetLive(true), &s)[..],
-            [Do::Host(HostCommand::LiveStart { provider: None, speak: false })]
+            [Do::Host(HostCommand::LiveStart {
+                provider: None,
+                speak: false
+            })]
         ));
         assert!(matches!(
             &on_command(CommandAction::SetLive(false), &s)[..],
             [Do::Host(HostCommand::LiveStop)]
         ));
         assert_eq!(on_command(CommandAction::Quit, &s), vec![Do::Quit]);
-        assert_eq!(on_command(CommandAction::DriveLocked, &s), vec![Do::OpenSettings(Pane::Safety)]);
-        assert_eq!(on_command(CommandAction::CopyAnswer("a".into()), &s), vec![Do::Copy("a".into())]);
+        assert_eq!(
+            on_command(CommandAction::DriveLocked, &s),
+            vec![Do::OpenSettings(Pane::Safety)]
+        );
+        assert_eq!(
+            on_command(CommandAction::CopyAnswer("a".into()), &s),
+            vec![Do::Copy("a".into())]
+        );
     }
 
     #[test]

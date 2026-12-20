@@ -104,7 +104,11 @@ impl OverlayPrefs {
                 .and_then(Rgba::parse)
         };
         let colour = |k: &str| {
-            let nested = if k == TEXT_COLOR_KEY { style("text") } else { style("background") };
+            let nested = if k == TEXT_COLOR_KEY {
+                style("text")
+            } else {
+                style("background")
+            };
             nested.or_else(|| s.extra.get(k).and_then(Value::as_str).and_then(Rgba::parse))
         };
         OverlayPrefs {

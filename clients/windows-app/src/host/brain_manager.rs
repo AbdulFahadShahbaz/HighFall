@@ -313,7 +313,9 @@ pub fn dev_python() -> Option<PathBuf> {
 pub fn find_python(exe: &Path) -> Option<PathBuf> {
     pick_python(
         bundled_python(exe),
-        std::env::var_os(PYTHON_ENV).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+        std::env::var_os(PYTHON_ENV)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty()),
         dev_python(),
     )
 }
@@ -509,8 +511,14 @@ mod tests {
         std::fs::write(&dev, b"").unwrap();
         let bundled = Some(PathBuf::from("bundled.exe"));
         assert_eq!(pick_python(bundled.clone(), Some(named.clone()), None), bundled);
-        assert_eq!(pick_python(None, Some(named.clone()), Some(dev.clone())), Some(named.clone()));
-        assert_eq!(pick_python(None, Some(dir.join("gone.exe")), Some(dev.clone())), Some(dev.clone()));
+        assert_eq!(
+            pick_python(None, Some(named.clone()), Some(dev.clone())),
+            Some(named.clone())
+        );
+        assert_eq!(
+            pick_python(None, Some(dir.join("gone.exe")), Some(dev.clone())),
+            Some(dev.clone())
+        );
         assert_eq!(pick_python(None, None, Some(dir.join("gone.exe"))), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }

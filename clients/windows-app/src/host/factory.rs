@@ -224,7 +224,10 @@ pub(crate) mod tests {
         assert_eq!(cfg.confirmations, Some(true));
         assert_eq!(cfg.app_notes, Some(true));
         assert_eq!(cfg.owner_token.as_deref(), Some("tok"));
-        assert_eq!(cfg.extra_capabilities, ["draw", "draw.visible", "live", "voice.out", "style"]);
+        assert_eq!(
+            cfg.extra_capabilities,
+            ["draw", "draw.visible", "live", "voice.out", "style"]
+        );
         assert_eq!(cfg.speed, None);
         assert_eq!(cfg.scope, CaptureScope::FullScreen { display: 2 });
         s.drive_consent = true;

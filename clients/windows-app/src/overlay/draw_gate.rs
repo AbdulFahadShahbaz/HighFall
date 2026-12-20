@@ -716,7 +716,10 @@ pub fn parse_style(line: &str) -> Result<OverlayStyle, String> {
             _ => return Err(format!("bad_command: style has no option {k:?}")),
         };
         if !allowed.contains(&v.as_str()) {
-            return Err(format!("bad_command: style {k}={v} is not one of {}", allowed.join(", ")));
+            return Err(format!(
+                "bad_command: style {k}={v} is not one of {}",
+                allowed.join(", ")
+            ));
         }
         match k.to_ascii_lowercase().as_str() {
             "text" => st.text = Some(v),
@@ -787,7 +790,10 @@ mod tests {
         assert_eq!(st.background.as_deref(), Some("indigo"));
         assert_eq!(st.size.as_deref(), Some("large"));
         assert_eq!(st.pointer.as_deref(), Some("slow"));
-        assert_eq!(parse_style("style bg=\"Black\"").unwrap().background.as_deref(), Some("black"));
+        assert_eq!(
+            parse_style("style bg=\"Black\"").unwrap().background.as_deref(),
+            Some("black")
+        );
         assert!(parse_style("style").is_err());
         assert!(parse_style("style text=chartreuse").is_err());
         assert!(parse_style("style font=big").is_err());
@@ -799,8 +805,14 @@ mod tests {
         let (mut g, rx, shared) = gate();
         shared.set_paused(true);
         let m = mapping();
-        assert_eq!(g.line("style", "style text=black background=white", &m, None, Mode::DryRun), Ok("overlay"));
-        assert!(matches!(rx.try_recv(), Ok(HostEvent::Style(OverlayStyle { text: Some(_), .. }))));
+        assert_eq!(
+            g.line("style", "style text=black background=white", &m, None, Mode::DryRun),
+            Ok("overlay")
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostEvent::Style(OverlayStyle { text: Some(_), .. }))
+        ));
     }
 
     use super::*;

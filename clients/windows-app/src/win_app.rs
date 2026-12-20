@@ -35,8 +35,8 @@ use freefall_windows::hooks::{self, KeyEdge};
 
 use crate::app::{self, BrainAnswer, BrainService, Do};
 use crate::contracts::{
-    AppSettings, ConnStatus, HostApi, HostCommand, HostEvent, Mode, SecretStore, SessionInfo,
-    SettingsChange, StoreApi, SystemClock, UiSink, VoiceControl,
+    AppSettings, ConnStatus, HostApi, HostCommand, HostEvent, Mode, SecretStore, SessionInfo, SettingsChange, StoreApi,
+    SystemClock, UiSink, VoiceControl,
 };
 use crate::host::consent_bridge::{ANSWER_WAIT, ConsentQuestion};
 use crate::host::win_factory::WinFactory;
@@ -104,9 +104,14 @@ impl UiSink for SharedSink {
 enum Later {
     Do(Do),
     Consent(ConsentQuestion),
-    Onboarding { restart: bool },
+    Onboarding {
+        restart: bool,
+    },
     /// The tray menu (TrackPopupMenu runs its own message loop).
-    Menu { x: i32, y: i32 },
+    Menu {
+        x: i32,
+        y: i32,
+    },
 }
 
 struct App {
@@ -439,7 +444,8 @@ impl App {
             }
             Err(e) => {
                 let reason = crate::host::plain_reason(&e);
-                self.model.apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
+                self.model
+                    .apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
                 self.refresh();
             }
         }
@@ -641,7 +647,9 @@ impl App {
                     }
                     continue;
                 }
-                if vk == 0x1B && let Some(o) = self.overlay.as_mut() {
+                if vk == 0x1B
+                    && let Some(o) = self.overlay.as_mut()
+                {
                     o.answer_key(false, injected);
                 }
             }
@@ -935,12 +943,7 @@ fn draw_gate(shared: Arc<DrawShared>, sink: SharedSink) -> DrawGate {
 }
 
 /// The voice package with the real microphone, speaker and recognizer.
-fn build_voice(
-    s: &AppSettings,
-    host: HostHandle,
-    vault: &dyn SecretStore,
-    events: voice::Events,
-) -> (Voice, bool) {
+fn build_voice(s: &AppSettings, host: HostHandle, vault: &dyn SecretStore, events: voice::Events) -> (Voice, bool) {
     let player = voice::Player::new();
     let works = player.as_ref().is_ok_and(|p| p.works());
     let sink: voice::speaker::Sink = match player {
@@ -1055,7 +1058,9 @@ fn run_later(l: Later) {
         }
         Later::Consent(q) => ask_consent(hwnd, q),
         Later::Menu { x, y } => {
-            let Some(tray) = with_app(|a| a.tray.take()).flatten() else { return };
+            let Some(tray) = with_app(|a| a.tray.take()).flatten() else {
+                return;
+            };
             let items = tray::menu(Some(("Check for updates\u{2026}", true)), None);
             let picked = tray.show_menu(&items, x, y);
             with_app(|a| a.tray = Some(tray));
@@ -1084,9 +1089,8 @@ fn run_later(l: Later) {
         Later::Do(Do::AskDrive) => {
             let Some(s) = with_app(|a| a.settings()) else { return };
             let target = Some(s.private_app.clone()).filter(|p| !p.is_empty());
-            let (n, change) = pages::drive_consent::select_drive(&s, &mut || {
-                pages::ask_drive_consent(hwnd, target.as_deref())
-            });
+            let (n, change) =
+                pages::drive_consent::select_drive(&s, &mut || pages::ask_drive_consent(hwnd, target.as_deref()));
             with_app(|a| a.save(n, change, PageEffect::None));
         }
         Later::Do(Do::Quit) => {
@@ -1111,8 +1115,7 @@ fn ask_consent(hwnd: Option<HWND>, q: ConsentQuestion) {
         s.disclosure_recipients.as_deref(),
     );
     let answer = pages::ask_disclosure(hwnd, &view, s.see_freefall);
-    let yes = answer == DisclosureAnswer::Understand
-        && pages::disclosure::may_accept(&s.capture_mode, &s.private_app);
+    let yes = answer == DisclosureAnswer::Understand && pages::disclosure::may_accept(&s.capture_mode, &s.private_app);
     with_app(|a| {
         if let Some(tx) = &a.consent_tx {
             let _ = tx.send(yes);
@@ -1122,7 +1125,10 @@ fn ask_consent(hwnd: Option<HWND>, q: ConsentQuestion) {
             let _ = a.store.update(n);
         }
     });
-    if matches!(answer, DisclosureAnswer::UsePrivate | DisclosureAnswer::ShareWholeScreen) {
+    if matches!(
+        answer,
+        DisclosureAnswer::UsePrivate | DisclosureAnswer::ShareWholeScreen
+    ) {
         let n = pages::disclosure::switch_scope(&s, answer);
         let needs_app = n.capture_mode == "app" && n.private_app.trim().is_empty();
         with_app(|a| a.save(n, SettingsChange::Reconnect, PageEffect::None));
@@ -1209,7 +1215,11 @@ impl PagesHost for AppPages {
             OptionList::Voices => {
                 let mut v = vec![(String::new(), "Default voice".to_string())];
                 if s.voice_engine == "openai" {
-                    v.extend(voice::speaker::CLOUD_VOICES.iter().map(|n| (n.to_string(), n.to_string())));
+                    v.extend(
+                        voice::speaker::CLOUD_VOICES
+                            .iter()
+                            .map(|n| (n.to_string(), n.to_string())),
+                    );
                 } else {
                     v.extend(voice::SystemTts::voices());
                 }

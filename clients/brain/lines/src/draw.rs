@@ -125,7 +125,10 @@ pub fn parse_style(verb_word: &str, rest: &str, raw: &str, index: i64) -> Option
             .map_or(key.clone(), |(_, b)| b.to_string());
         let value = lower(value.trim_matches(|c| c == '"' || c == '\''));
         let Some((_, allowed)) = STYLE_OPTIONS.iter().find(|(k, _)| *k == key) else {
-            return bad(format!("unknown style option {}: text, background, size or pointer", repr(&key)));
+            return bad(format!(
+                "unknown style option {}: text, background, size or pointer",
+                repr(&key)
+            ));
         };
         if !allowed.contains(&value.as_str()) {
             return bad(format!("style {key} must be one of {}", allowed.join(", ")));
