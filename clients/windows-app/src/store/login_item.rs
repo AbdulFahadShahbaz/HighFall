@@ -6,7 +6,7 @@
 //! The registry calls need the `Win32_System_Registry` feature of the
 //! `windows` crate, which windows-app/Cargo.toml does not enable yet: they
 //! are compiled out (`cfg(all(windows, any()))`) until P0 adds the feature
-//! and changes each `any()` in this file to `all()`. Until then the
+//! and replaces `all(windows, any())` with `windows` in this file. Until then the
 //! functions answer Err([`NOT_IN_THIS_BUILD`]).
 
 use std::path::Path;
@@ -134,7 +134,7 @@ pub fn format_os_version(
 }
 
 // TODO(P0): enable `Win32_System_Registry` in windows-app/Cargo.toml, then
-// change `any()` to `all()` in the two cfgs below.
+// replace `all(windows, any())` with `windows` in this file.
 #[cfg(all(windows, any()))]
 mod imp {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};

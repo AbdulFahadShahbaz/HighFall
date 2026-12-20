@@ -6,8 +6,9 @@
 //!
 //! Needs the `Win32_Networking_WinHttp` feature of the `windows` crate,
 //! which windows-app/Cargo.toml does not enable yet: this file is compiled
-//! out until P0 adds the feature and changes `any()` to `all()` below.
-// TODO(P0): enable Win32_Networking_WinHttp, then `any()` -> `all()`.
+//! out until P0 adds the feature and replaces `all(windows, any())` with
+//! `windows` below.
+// TODO(P0): enable Win32_Networking_WinHttp, then `all(windows, any())` -> `windows`.
 #![cfg(all(windows, any()))]
 
 use std::ffi::c_void;

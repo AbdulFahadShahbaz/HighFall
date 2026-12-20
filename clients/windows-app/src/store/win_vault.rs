@@ -5,8 +5,9 @@
 //!
 //! Needs the `Win32_Security_Credentials` feature of the `windows` crate,
 //! which windows-app/Cargo.toml does not enable yet: this file is compiled
-//! out until P0 adds the feature and changes `any()` to `all()` below.
-// TODO(P0): enable Win32_Security_Credentials, then `any()` -> `all()`.
+//! out until P0 adds the feature and replaces `all(windows, any())` with
+//! `windows` below.
+// TODO(P0): enable Win32_Security_Credentials, then `all(windows, any())` -> `windows`.
 #![cfg(all(windows, any()))]
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};

@@ -4,7 +4,7 @@
 //! Windows needs the `Win32_Security_Authorization` feature of the
 //! `windows` crate, which windows-app/Cargo.toml does not enable yet: that
 //! code is compiled out (`cfg(all(windows, any()))`) until P0 adds the
-//! feature and changes each `any()` in this file to `all()`. Until then the
+//! feature and replaces `all(windows, any())` with `windows` in this file. Until then the
 //! file keeps the ACL it inherits from `%USERPROFILE%` (the user, SYSTEM
 //! and Administrators), and [`OWNER_ONLY`] says so.
 
@@ -32,7 +32,7 @@ mod imp {
 }
 
 // TODO(P0): enable `Win32_Security_Authorization` in windows-app/Cargo.toml,
-// then change `any()` to `all()` in the two cfgs below.
+// then replace `all(windows, any())` with `windows` in this file.
 #[cfg(all(windows, any()))]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
@@ -98,17 +98,9 @@ mod imp {
     }
 }
 
-#[cfg(all(windows, not(any())))]
-mod imp {
-    use std::path::Path;
-
-    /// The inherited profile ACL stays (see the module comment).
-    pub fn restrict(_p: &Path) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
+/// Elsewhere (and on Windows until the feature is on) the file keeps the
+/// ACL it inherits (see the module comment).
+#[cfg(not(any(unix, all(windows, any()))))]
 mod imp {
     use std::path::Path;
 

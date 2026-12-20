@@ -7,7 +7,10 @@
 //! `paths::known_folders` (shell), `win_acl`, `win_vault`, `win_http` and
 //! the registry half of `login_item`. The last four need `windows` crate
 //! features windows-app/Cargo.toml does not enable yet, so they are
-//! compiled out behind `cfg(all(windows, any()))` with a TODO(P0) each;
+//! compiled out behind `cfg(all(windows, any()))` with a TODO(P0) each
+//! (P0: enable the features, then replace `all(windows, any())` with
+//! `windows` in mod.rs, win_acl.rs, win_vault.rs, win_http.rs and
+//! login_item.rs);
 //! until then [`default_vault`] is in memory and [`default_http`] reaches
 //! loopback only.
 
