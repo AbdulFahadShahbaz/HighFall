@@ -41,8 +41,14 @@ impl SecretStore for CredVault {
         unsafe {
             CredReadW(&HSTRING::from(target_name(account)), CRED_TYPE_GENERIC, None, &mut p).ok()?;
             let c = &*p;
-            let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
-            let text = decode(blob);
+            let text = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+                None
+            } else {
+                decode(std::slice::from_raw_parts(
+                    c.CredentialBlob,
+                    c.CredentialBlobSize as usize,
+                ))
+            };
             CredFree(p as *const core::ffi::c_void);
             text
         }

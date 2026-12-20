@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use freefall_client_core::protocol::Mode;
 use serde::Deserialize;
 
+use crate::contracts::AppSettings;
+
 /// A provider the app offers, with the brain's vendor prefix and key name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProviderInfo {
@@ -573,6 +575,74 @@ pub fn provider_after_saving_key(current: &str, account: &str) -> Option<&'stati
 /// The one default provider (the brain's `Config.provider`).
 pub const DEFAULT_PROVIDER: &str = "OpenRouter";
 
+// --- The first model of a fresh install (AppState+FirstModel.swift) --------
+
+/// The provider an install from before the first-model pick implicitly
+/// used: it saved the provider only when it changed, and started on OpenAI.
+pub const LEGACY_PROVIDER: &str = "OpenAI";
+pub const LEGACY_MODEL: &str = "gpt-6-luna";
+
+/// Settings left by an install from before the first-model pick. Only a
+/// fresh install with none of them gets the pick.
+pub fn existing_install(s: &AppSettings) -> bool {
+    s.onboarded || !s.model.trim().is_empty() || s.disclosure_recipients.is_some() || s.disclosure_accepted.is_some()
+}
+
+/// Fill in a provider that was never chosen (AppState.init), right after
+/// loading and before the legacy disclosure is migrated:
+/// - a saved provider is kept (its model defaults to the provider's own);
+/// - an existing install keeps its implicit OpenAI choice, so the consent
+///   it gave names the same company;
+/// - a fresh install starts on [`first_working`] with the saved keys only
+///   (the slow checks refine it later, [`refine_first_model`]) and is
+///   marked `providerPickedForMe`.
+///
+/// Returns whether anything changed (then save).
+pub fn settle_provider(s: &mut AppSettings, saved: &[String], picks: &ModelPicks) -> bool {
+    if !s.provider.trim().is_empty() {
+        if s.model.trim().is_empty() {
+            s.model = provider(&s.provider).default_model.to_string();
+            return true;
+        }
+        return false;
+    }
+    if existing_install(s) {
+        s.provider = LEGACY_PROVIDER.into();
+        if s.model.trim().is_empty() {
+            s.model = LEGACY_MODEL.into();
+        }
+        return true;
+    }
+    let pick = first_working(saved, false, &[], picks);
+    s.provider = pick.provider;
+    s.model = pick.model;
+    s.provider_picked_for_me = true;
+    true
+}
+
+/// Whether the slow checks (Codex sign-in, Ollama's list) are worth
+/// running: only for a provider the app picked, and one they could beat.
+pub fn should_refine(s: &AppSettings, picks: &ModelPicks) -> bool {
+    s.provider_picked_for_me && may_improve(&s.provider, picks)
+}
+
+/// Apply the pick made with the slow checks' answers, unless the user chose
+/// a provider meanwhile. Returns whether the provider or model changed
+/// (then save, and restart the brain: `settings::classify` says Restart).
+pub fn refine_first_model(s: &mut AppSettings, pick: &ModelChoice) -> bool {
+    if !s.provider_picked_for_me || (pick.provider == s.provider && pick.model == s.model) {
+        return false;
+    }
+    s.provider = pick.provider.clone();
+    s.model = pick.model.clone();
+    true
+}
+
+/// The user chose a provider or typed a model: never picked again.
+pub fn user_chose(s: &mut AppSettings) {
+    s.provider_picked_for_me = false;
+}
+
 /// Turning "Use my ChatGPT plan" off restores the provider from before,
 /// never the Demo model.
 pub fn provider_after_chatgpt_off(previous: Option<&str>) -> String {
@@ -762,6 +832,63 @@ mod tests {
         assert_eq!(provider_after_chatgpt_off(Some("Demo")), DEFAULT_PROVIDER);
         assert_eq!(provider_after_chatgpt_off(Some(CHATGPT_PLAN)), DEFAULT_PROVIDER);
         assert_eq!(provider_after_chatgpt_off(None), DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_first_model_of_a_fresh_install() {
+        let p = picks();
+        // Fresh: the saved keys decide, and the pick is marked as ours.
+        let mut s = AppSettings::default();
+        assert!(!existing_install(&s));
+        assert!(settle_provider(&mut s, &[], &p));
+        assert_eq!((s.provider.as_str(), s.model.as_str()), ("Demo", "demo"));
+        assert!(s.provider_picked_for_me);
+        assert!(should_refine(&s, &p));
+        // The slow checks find a signed-in Codex.
+        let better = first_working(&[], true, &[], &p);
+        assert!(refine_first_model(&mut s, &better));
+        assert_eq!(s.provider, CHATGPT_PLAN);
+        assert!(!should_refine(&s, &p), "nothing beats the ChatGPT plan");
+        assert!(!refine_first_model(&mut s, &better), "the same pick changes nothing");
+        // The user chose meanwhile: kept.
+        user_chose(&mut s);
+        assert!(!refine_first_model(&mut s, &first_working(&[], false, &[], &p)));
+        assert_eq!(s.provider, CHATGPT_PLAN);
+        // A saved key with a safe measured model wins at once.
+        let mut s = AppSettings::default();
+        settle_provider(&mut s, &s_(&["OPENAI_API_KEY"]), &p);
+        assert_eq!((s.provider.as_str(), s.model.as_str()), ("OpenAI", "gpt-6-luna"));
+    }
+
+    #[test]
+    fn existing_installs_and_saved_providers_are_kept() {
+        let p = picks();
+        let mut s = AppSettings {
+            onboarded: true,
+            ..AppSettings::default()
+        };
+        assert!(existing_install(&s));
+        assert!(settle_provider(&mut s, &s_(&["OPENROUTER_API_KEY"]), &p));
+        assert_eq!((s.provider.as_str(), s.model.as_str()), (LEGACY_PROVIDER, LEGACY_MODEL));
+        assert!(!s.provider_picked_for_me);
+        let mut s = AppSettings {
+            disclosure_accepted: Some(true),
+            model: "gpt-x".into(),
+            ..AppSettings::default()
+        };
+        settle_provider(&mut s, &[], &p);
+        assert_eq!((s.provider.as_str(), s.model.as_str()), ("OpenAI", "gpt-x"));
+        let mut s = AppSettings {
+            provider: "Gemini".into(),
+            ..AppSettings::default()
+        };
+        assert!(settle_provider(&mut s, &[], &p));
+        assert_eq!(s.model, "gemini-3.1-flash-lite");
+        assert!(!settle_provider(&mut s, &[], &p), "nothing left to fill");
+    }
+
+    fn s_(v: &[&str]) -> Vec<String> {
+        s(v)
     }
 
     #[test]

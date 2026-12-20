@@ -33,10 +33,12 @@ pub mod win_vault;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use agent_cli::{AgentCli, extract_login_url, find_agent_cli};
 pub use history::{StepRecord, TaskBook, TaskRecord};
 pub use keycheck::{Http, KeyVerdict, check_key};
+pub use login_item::{login_item_enabled, set_login_item, startup_approved_disabled};
 pub use memory::MemoryStore;
-pub use models::{ModelChoice, ProviderInfo, first_working, key_accounts, providers};
+pub use models::{ModelChoice, ProviderInfo, first_working, key_accounts, providers, settle_provider};
 pub use notes::{NotesOp, notes_args, parse_notes};
 pub use paths::{Paths, paths};
 pub use redact::redact;

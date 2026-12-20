@@ -330,7 +330,9 @@ pub fn diagnostic_report(p: &Paths, s: &AppSettings, status: &str, secrets: &[St
 
 /// [`diagnostic_report`] with all the facts the app knows.
 pub fn diagnostic_report_with(p: &Paths, f: &Facts, secrets: &[String]) -> String {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
     let mut all = secrets.to_vec();
     all.extend(super::redact::proxy_passwords(&env));
     report_text(f, &brain_logs(p), &all, &home_dir())

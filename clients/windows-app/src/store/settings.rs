@@ -225,7 +225,13 @@ pub fn migrate(s: &mut AppSettings, legacy: &dyn Fn(&AppSettings) -> Vec<String>
 /// The companies the saved provider's planner sends to: the legacy
 /// disclosure named the planner only (Live off).
 pub fn legacy_recipients(s: &AppSettings) -> Vec<String> {
-    let spec = super::models::spec(&s.provider, &s.model);
+    // An install old enough to hold the flag implicitly used OpenAI.
+    let provider = if s.provider.trim().is_empty() {
+        super::models::LEGACY_PROVIDER
+    } else {
+        s.provider.as_str()
+    };
+    let spec = super::models::spec(provider, &s.model);
     freefall_client_core::disclosure::recipient(&spec, &freefall_client_core::disclosure::env_base_url)
         .into_iter()
         .collect()
@@ -419,6 +425,11 @@ mod tests {
         assert!(migrate(&mut s, &|_| vec!["X".into()]));
         assert_eq!(s.disclosure_recipients, Some(vec!["Kept".to_string()]));
         assert!(!migrate(&mut s, &|_| vec![]));
+    }
+
+    #[test]
+    fn the_legacy_recipient_of_an_unset_provider_is_openai() {
+        assert_eq!(legacy_recipients(&AppSettings::default()), vec!["OpenAI".to_string()]);
     }
 
     #[test]

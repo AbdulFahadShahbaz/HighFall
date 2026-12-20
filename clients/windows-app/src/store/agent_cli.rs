@@ -252,108 +252,149 @@ pub fn process_env() -> Env {
         .collect()
 }
 
-fn env_path(env: &Env, name: &str) -> Option<PathBuf> {
-    env.get(name).filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+fn env_str<'a>(env: &'a Env, name: &str) -> Option<&'a str> {
+    env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
+/// The path rules are plain string rules so they can be tested for Windows
+/// on any OS: `win` picks the separators and drive-letter paths.
+const WIN: bool = cfg!(windows);
+
+fn join(base: &str, parts: &[&str], win: bool) -> String {
+    let sep = if win { '\\' } else { '/' };
+    let mut out = base.trim_end_matches(['\\', '/']).to_string();
+    for p in parts {
+        out.push(sep);
+        out.push_str(p);
+    }
+    out
+}
+
+fn normal(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    normal(a) == normal(b)
+}
+
+fn text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
 }
 
 /// The usual install folders, searched before PATH so an earlier PATH
 /// folder cannot shadow a normal install: npm's global folder, the user's
 /// own bin folders, WinGet links, Node in Program Files.
 pub fn candidate_dirs(env: &Env) -> Vec<PathBuf> {
+    candidate_dirs_on(env, WIN).into_iter().map(PathBuf::from).collect()
+}
+
+fn candidate_dirs_on(env: &Env, win: bool) -> Vec<String> {
     let mut out = vec![];
-    if let Some(a) = env_path(env, "APPDATA") {
-        out.push(a.join("npm"));
+    if let Some(a) = env_str(env, "APPDATA") {
+        out.push(join(a, &["npm"], win));
     }
-    if let Some(home) = env_path(env, "USERPROFILE").or_else(|| env_path(env, "HOME")) {
-        for d in [".local/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"] {
-            out.push(d.split('/').fold(home.clone(), |p, part| p.join(part)));
+    if let Some(home) = env_str(env, "USERPROFILE").or_else(|| env_str(env, "HOME")) {
+        for d in [
+            [".local", "bin"],
+            [".npm-global", "bin"],
+            [".bun", "bin"],
+            [".volta", "bin"],
+            [".cargo", "bin"],
+        ] {
+            out.push(join(home, &d, win));
         }
     }
-    if let Some(l) = env_path(env, "LOCALAPPDATA") {
-        out.push(l.join("Microsoft").join("WinGet").join("Links"));
-        out.push(l.join("Programs").join("codex"));
+    if let Some(l) = env_str(env, "LOCALAPPDATA") {
+        out.push(join(l, &["Microsoft", "WinGet", "Links"], win));
+        out.push(join(l, &["Programs", "codex"], win));
     }
-    if let Some(pf) = env_path(env, "PROGRAMFILES") {
-        out.push(pf.join("nodejs"));
+    if let Some(pf) = env_str(env, "PROGRAMFILES") {
+        out.push(join(pf, &["nodejs"], win));
     }
     out
 }
 
 /// PATH folders that may be searched: absolute only, never the current
-/// folder (so PATH=. never runs .\codex.cmd).
+/// folder (so PATH=. never runs .\\codex.cmd).
 pub fn path_dirs(path: Option<&str>, cwd: Option<&Path>) -> Vec<PathBuf> {
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    path.unwrap_or("")
-        .split(sep)
-        .map(|d| d.trim().trim_matches('"'))
-        .filter(|d| !d.is_empty())
+    let cwd = cwd.map(text);
+    path_dirs_on(path, cwd.as_deref(), WIN)
+        .into_iter()
         .map(PathBuf::from)
-        .filter(|d| is_absolute_local(d) && cwd.is_none_or(|c| !same_path(c, d)))
         .collect()
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    let n = |p: &Path| {
-        p.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase()
-    };
-    n(a) == n(b)
+fn path_dirs_on(path: Option<&str>, cwd: Option<&str>, win: bool) -> Vec<String> {
+    let sep = if win { ';' } else { ':' };
+    path.unwrap_or("")
+        .split(sep)
+        .map(|d| d.trim().trim_matches('"'))
+        .filter(|d| !d.is_empty() && is_absolute_local_on(d, win) && cwd.is_none_or(|c| !same_path(c, d)))
+        .map(str::to_string)
+        .collect()
 }
 
-/// An absolute path on a local drive (`C:\...` or `/...`), not a network
-/// share (`\\server\...`) or a device path (`\\?\`, `\\.\`).
+/// An absolute path on a local drive (`C:\\...` or `/...`), not a network
+/// share (`\\\\server\\...`) or a device path (`\\\\?\\`, `\\\\.\\`).
 pub fn is_absolute_local(p: &Path) -> bool {
-    let s = p.to_string_lossy();
+    is_absolute_local_on(&text(p), WIN)
+}
+
+fn is_absolute_local_on(s: &str, win: bool) -> bool {
     if s.starts_with("\\\\") || s.starts_with("//") {
         return false;
     }
     let b = s.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    drive || (!cfg!(windows) && s.starts_with('/'))
+    drive || (!win && s.starts_with('/'))
 }
 
 /// Folders a CLI may run from: under the user's profile, Program Files or
 /// the Windows folder, and never under a temp folder or Downloads, which
 /// any program (or a browser) writes to. `..` is never accepted.
 pub fn trusted_location(p: &Path, env: &Env) -> bool {
-    if !is_absolute_local(p) || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    trusted_location_on(&text(p), env, WIN)
+}
+
+fn trusted_location_on(p: &str, env: &Env, win: bool) -> bool {
+    if !is_absolute_local_on(p, win) || p.split(['\\', '/']).any(|c| c == "..") {
         return false;
     }
-    let under = |root: &Path| {
-        let r = root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_lowercase();
-        let s = p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let s = normal(p);
+    let under = |root: &str| {
+        let r = normal(root);
         !r.is_empty() && (s == r || s.starts_with(&format!("{r}/")))
     };
-    let mut bad: Vec<PathBuf> = ["TEMP", "TMP"].iter().filter_map(|n| env_path(env, n)).collect();
-    if let Some(home) = env_path(env, "USERPROFILE") {
-        bad.push(home.join("Downloads"));
-        bad.push(home.join("AppData").join("Local").join("Temp"));
+    let mut bad: Vec<String> = ["TEMP", "TMP"]
+        .iter()
+        .filter_map(|n| env_str(env, n))
+        .map(str::to_string)
+        .collect();
+    if let Some(home) = env_str(env, "USERPROFILE") {
+        bad.push(join(home, &["Downloads"], win));
+        bad.push(join(home, &["AppData", "Local", "Temp"], win));
     }
     if bad.iter().any(|b| under(b)) {
         return false;
     }
-    let good: Vec<PathBuf> = [
+    let good = [
         "USERPROFILE",
         "PROGRAMFILES",
         "PROGRAMFILES(X86)",
         "PROGRAMW6432",
         "SYSTEMROOT",
-    ]
-    .iter()
-    .filter_map(|n| env_path(env, n))
-    .collect();
-    good.iter().any(|g| under(g)) || (!cfg!(windows) && is_absolute_local(p))
+    ];
+    good.iter().filter_map(|n| env_str(env, n)).any(under) || !win
 }
 
 /// File names tried in each folder: a native executable, then npm's shim.
 pub fn file_names(name: &str) -> Vec<String> {
-    if cfg!(windows) {
+    file_names_on(name, WIN)
+}
+
+fn file_names_on(name: &str, win: bool) -> Vec<String> {
+    if win {
         vec![format!("{name}.exe"), format!("{name}.cmd")]
     } else {
         vec![name.to_string()]
@@ -371,24 +412,37 @@ pub fn find_with(
     cwd: Option<&Path>,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
+    let cwd = cwd.map(text);
+    find_with_on(name, explicit, env, cwd.as_deref(), exists, WIN)
+}
+
+fn find_with_on(
+    name: &str,
+    explicit: Option<&str>,
+    env: &Env,
+    cwd: Option<&str>,
+    exists: &dyn Fn(&Path) -> bool,
+    win: bool,
+) -> Option<PathBuf> {
     if let Some(e) = explicit.map(str::trim).filter(|e| !e.is_empty()) {
         let p = PathBuf::from(e);
-        return (trusted_location(&p, env) && exists(&p)).then_some(p);
+        return (trusted_location_on(e, env, win) && exists(&p)).then_some(p);
     }
-    let mut seen: Vec<PathBuf> = vec![];
-    let dirs = candidate_dirs(env)
-        .into_iter()
-        .chain(path_dirs(env.get("PATH").map(String::as_str), cwd));
+    let mut seen: Vec<String> = vec![];
+    let dirs =
+        candidate_dirs_on(env, win)
+            .into_iter()
+            .chain(path_dirs_on(env.get("PATH").map(String::as_str), cwd, win));
     for dir in dirs {
         if seen.iter().any(|s| same_path(s, &dir)) {
             continue;
         }
         seen.push(dir.clone());
-        if !trusted_location(&dir, env) {
+        if !trusted_location_on(&dir, env, win) {
             continue;
         }
-        for f in file_names(name) {
-            let c = dir.join(f);
+        for f in file_names_on(name, win) {
+            let c = PathBuf::from(join(&dir, &[&f], win));
             if exists(&c) {
                 return Some(c);
             }
@@ -412,6 +466,10 @@ pub fn find_agent_cli(name: &str) -> Option<PathBuf> {
 /// The environment a CLI gets: what it needs to run and reach the network,
 /// never the brain's keys; PATH is the CLI's folder plus trusted folders.
 pub fn child_env(env: &Env, cli: &Path) -> Vec<(String, String)> {
+    child_env_on(env, &text(cli), WIN)
+}
+
+fn child_env_on(env: &Env, cli: &str, win: bool) -> Vec<(String, String)> {
     const KEEP: [&str; 27] = [
         "SYSTEMROOT",
         "SYSTEMDRIVE",
@@ -446,22 +504,20 @@ pub fn child_env(env: &Env, cli: &Path) -> Vec<(String, String)> {
         .filter(|(k, _)| KEEP.contains(&k.as_str()) || k.starts_with("LC_") || k.as_str() == "ALL_PROXY")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut path: Vec<PathBuf> = vec![];
-    let sys = env_path(env, "SYSTEMROOT").map(|r| vec![r.join("System32"), r.clone()]);
-    let dirs = cli
-        .parent()
-        .map(Path::to_path_buf)
+    let parent = cli.rfind(['\\', '/']).map(|i| cli[..i].to_string());
+    let sys = env_str(env, "SYSTEMROOT").map(|r| vec![join(r, &["System32"], win), r.to_string()]);
+    let dirs = parent
         .into_iter()
-        .chain(candidate_dirs(env))
+        .chain(candidate_dirs_on(env, win))
         .chain(sys.unwrap_or_default());
+    let mut path: Vec<String> = vec![];
     for d in dirs {
-        if trusted_location(&d, env) && !path.iter().any(|p| same_path(p, &d)) {
+        if trusted_location_on(&d, env, win) && !path.iter().any(|p| same_path(p, &d)) {
             path.push(d);
         }
     }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let joined = path.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(sep);
-    out.push(("PATH".into(), joined));
+    let sep = if win { ";" } else { ":" };
+    out.push(("PATH".into(), path.join(sep)));
     out
 }
 
@@ -560,40 +616,37 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    fn find_on(
+        name: &str,
+        explicit: Option<&str>,
+        env: &Env,
+        cwd: Option<&str>,
+        exists: &dyn Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        find_with_on(name, explicit, env, cwd, exists, true)
+    }
+
+    fn trusted(p: &str, e: &Env) -> bool {
+        trusted_location_on(p, e, true)
+    }
+
     #[test]
     fn trusted_path_rules() {
         let e = env();
-        assert!(trusted_location(Path::new("C:\\Users\\sam\\AppData\\Roaming\\npm"), &e));
-        assert!(trusted_location(Path::new("C:\\Program Files\\nodejs"), &e));
-        assert!(trusted_location(Path::new("c:/windows/system32"), &e));
-        assert!(!trusted_location(
-            Path::new("C:\\Users\\sam\\AppData\\Local\\Temp\\x"),
-            &e
-        ));
-        assert!(!trusted_location(Path::new("C:\\Users\\sam\\Downloads"), &e));
-        assert!(
-            !trusted_location(Path::new("C:\\tools"), &e),
-            "outside the trusted roots"
-        );
-        assert!(!trusted_location(Path::new("C:\\Users\\sam\\..\\bob"), &e));
-        assert!(!trusted_location(Path::new("\\\\srv\\share"), &e));
-        assert!(!trusted_location(Path::new("npm"), &e));
-        assert!(
-            !trusted_location(Path::new("C:\\Users\\samuel"), &e),
-            "a prefix is not a parent"
-        );
-        let dirs = path_dirs(e.get("PATH").map(String::as_str), Some(Path::new("C:\\tools")));
-        assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("C:\\Users\\sam\\Downloads"),
-                PathBuf::from("C:\\Program Files\\Git\\cmd")
-            ]
-        );
+        assert!(trusted("C:\\Users\\sam\\AppData\\Roaming\\npm", &e));
+        assert!(trusted("C:\\Program Files\\nodejs", &e));
+        assert!(trusted("c:/windows/system32", &e));
+        assert!(!trusted("C:\\Users\\sam\\AppData\\Local\\Temp\\x", &e));
+        assert!(!trusted("C:\\Users\\sam\\Downloads", &e));
+        assert!(!trusted("C:\\tools", &e), "outside the trusted roots");
+        assert!(!trusted("C:\\Users\\sam\\..\\bob", &e));
+        assert!(!trusted("\\\\srv\\share", &e));
+        assert!(!trusted("npm", &e));
+        assert!(!trusted("C:\\Users\\samuel", &e), "a prefix is not a parent");
+        let dirs = path_dirs_on(e.get("PATH").map(String::as_str), Some("C:\\tools"), true);
+        assert_eq!(dirs, vec!["C:\\Users\\sam\\Downloads", "C:\\Program Files\\Git\\cmd"]);
     }
 
-    #[cfg(windows)]
     #[test]
     fn finding_a_cli() {
         let e = env();
@@ -606,17 +659,17 @@ mod tests {
         let exists = |p: &Path| files.iter().any(|f| Path::new(f) == p);
         // npm's folder comes first; Downloads (on PATH) is never used.
         assert_eq!(
-            find_with("codex", None, &e, None, &exists),
+            find_on("codex", None, &e, None, &exists),
             Some(PathBuf::from("C:\\Users\\sam\\AppData\\Roaming\\npm\\codex.cmd"))
         );
         assert_eq!(
-            find_with("claude", None, &e, None, &exists),
+            find_on("claude", None, &e, None, &exists),
             Some(PathBuf::from("C:\\Program Files\\Git\\cmd\\claude.exe"))
         );
-        assert_eq!(find_with("agy", None, &e, None, &exists), None);
+        assert_eq!(find_on("agy", None, &e, None, &exists), None);
         // An explicit path must be trusted, and nothing else is tried.
         assert_eq!(
-            find_with(
+            find_on(
                 "codex",
                 Some("C:\\Users\\sam\\.cargo\\bin\\codex.exe"),
                 &e,
@@ -626,17 +679,16 @@ mod tests {
             Some(PathBuf::from("C:\\Users\\sam\\.cargo\\bin\\codex.exe"))
         );
         assert_eq!(
-            find_with("codex", Some("C:\\Users\\sam\\Downloads\\codex.exe"), &e, None, &exists),
+            find_on("codex", Some("C:\\Users\\sam\\Downloads\\codex.exe"), &e, None, &exists),
             None
         );
-        assert_eq!(find_with("codex", Some("codex.exe"), &e, None, &exists), None);
+        assert_eq!(find_on("codex", Some("codex.exe"), &e, None, &exists), None);
     }
 
-    #[cfg(windows)]
     #[test]
     fn the_cli_environment_has_no_keys() {
         let e = env();
-        let c = child_env(&e, Path::new("C:\\Users\\sam\\AppData\\Roaming\\npm\\codex.cmd"));
+        let c = child_env_on(&e, "C:\\Users\\sam\\AppData\\Roaming\\npm\\codex.cmd", true);
         assert!(!c.iter().any(|(k, _)| k.contains("API_KEY")));
         assert!(c.iter().any(|(k, v)| k == "USERPROFILE" && v == "C:\\Users\\sam"));
         let path = &c.iter().find(|(k, _)| k == "PATH").unwrap().1;
@@ -650,6 +702,9 @@ mod tests {
         assert!(!is_absolute_local(Path::new("relative")));
         assert!(!is_absolute_local(Path::new("\\\\?\\C:\\x")));
         assert!(is_absolute_local(Path::new("D:/x")));
+        assert!(!is_absolute_local_on("/usr/bin", true) && is_absolute_local_on("/usr/bin", false));
+        assert_eq!(file_names_on("codex", true), vec!["codex.exe", "codex.cmd"]);
+        assert_eq!(file_names_on("codex", false), vec!["codex"]);
         assert_eq!(file_names("codex").len(), if cfg!(windows) { 2 } else { 1 });
     }
 }
