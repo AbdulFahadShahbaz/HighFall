@@ -406,8 +406,11 @@ impl<F: SessionFactory> Worker<F> {
             HostCommand::AudioBegin => {
                 // The user pressed talk: a new request (Mac `startListening`
                 // -> `resumeInput`). Only this resumes; AudioEnd never does.
-                if let Some(l) = self.live.as_mut() {
-                    resume_after_stop(l);
+                // With no session, it is tried now (Mac `connect()`).
+                match self.live.as_mut() {
+                    Some(l) => resume_after_stop(l),
+                    None if self.spec.is_some() && self.retry_at.is_none() => self.retry_at = Some(now),
+                    None => {}
                 }
             }
             HostCommand::AudioChunk(pcm) => {
@@ -444,6 +447,7 @@ impl<F: SessionFactory> Worker<F> {
             HostCommand::LiveStop => {
                 if let Some(l) = self.live.as_mut() {
                     l.live_fps = None;
+                    l.live_on = false;
                 }
                 self.with_client(|c| c.live_stop());
             }
@@ -1728,6 +1732,11 @@ mod tests {
         r.clock.advance(60_000);
         r.ticks(2);
         assert!(r.brains.try_recv().is_err(), "no retry after a no");
+        // A talk press is a new request: the session is tried again (and
+        // the disclosure asked again), as typed text does.
+        r.w.handle(HostCommand::AudioBegin);
+        r.ticks(1);
+        assert!(r.brains.try_recv().is_ok(), "the press opens a session");
     }
 
     #[test]

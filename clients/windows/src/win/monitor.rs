@@ -200,6 +200,13 @@ impl Monitor {
         }
     }
 
+    /// Drop the user events kept so far. Unlike [`drain`](Self::drain) it
+    /// keeps a lost-hooks report for the next drain (the Esc-twice
+    /// fail-safe is never thrown away).
+    pub fn discard(&self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+
     /// Everything the user did since the last call. If the hook thread died,
     /// Esc twice can no longer be seen: report it as pressed (fail-safe).
     pub fn drain(&self) -> Vec<UserEvent> {

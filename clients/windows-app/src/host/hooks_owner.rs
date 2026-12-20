@@ -67,6 +67,11 @@ impl<M: Forwarding + 'static> HookOwner<M> {
 /// A session's view of the hooks: user events from before it are dropped,
 /// and events are kept for it only while it lives (dropping the session's
 /// client drops the tap, which stops forwarding again).
+///
+/// Forwarding is one switch, so at most one tap may live at a time: the
+/// worker closes a session (dropping its client and tap) before it opens
+/// the next one. An old tap dropped after a new one opened would leave the
+/// new session deaf to Esc twice.
 pub struct SessionTap<M: Forwarding> {
     hooks: Arc<Mutex<M>>,
 }

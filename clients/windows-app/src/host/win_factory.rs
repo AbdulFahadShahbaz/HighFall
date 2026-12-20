@@ -41,7 +41,7 @@ impl Forwarding for Monitor {
         Monitor::set_forwarding(self, on);
     }
     fn discard(&self) {
-        let _ = self.drain();
+        Monitor::discard(self);
     }
 }
 
