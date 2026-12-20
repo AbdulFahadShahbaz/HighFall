@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::contracts::{
     AppSettings, CaptureChoice, Features, HostCommand, Mode, OverlayStyle, SessionSpec, SettingsChange,
 };
+use crate::host::brain_manager::StartFailure;
 use crate::host::{BrainManager, BrainSpec};
 use crate::pages::settings_panes::{self, Effect as PageEffect, Pane};
 use crate::pages::{HistoryStep, HistoryTask};
@@ -407,11 +408,48 @@ pub fn revive_needs_connect(conn: Option<&(String, Option<String>)>, url: &str, 
 
 /// A ticket and what starting the brain gave: the URL, the owner token
 /// (None: a brain this app did not start) and notes for the user.
-pub type BrainAnswer = (u64, Result<(String, Option<String>, Vec<String>), String>);
+pub type BrainAnswer = (u64, Result<(String, Option<String>, Vec<String>), StartFailure>);
 
+/// An answer to ticket `ticket` arrived: whether it answers the revive in
+/// flight. Any answer at or past the revive's ticket ends it (a newer
+/// start, from Retry or a settings change, replaced it), so a revive is
+/// never left pending and the next one may go out.
+pub fn revive_answered(revive: &mut Option<u64>, ticket: u64) -> bool {
+    match *revive {
+        Some(t) if t <= ticket => {
+            *revive = None;
+            t == ticket
+        }
+        _ => false,
+    }
+}
+
+/// Whether a failed start counts against the update (Installer
+/// `record_brain`): only a real launch of the app's own brain that died or
+/// never listened, from a user's start, not a revive's retry, a foreign
+/// listener on the port or a bad URL.
+pub fn counts_against_update(f: &StartFailure, revive: bool) -> bool {
+    f.launched && !revive
+}
+
+#[derive(Debug, PartialEq)]
 enum BrainReq {
     Ensure(u64, BrainSpec),
     Stop,
+}
+
+/// The requests waiting for the brain thread, merged: of Ensures with no
+/// Stop between them only the newest runs (each restarts python, and only
+/// the newest ticket's answer counts), so a backlog never builds up.
+fn coalesce(reqs: Vec<BrainReq>) -> Vec<BrainReq> {
+    let mut out: Vec<BrainReq> = Vec::with_capacity(reqs.len());
+    for r in reqs {
+        if matches!(r, BrainReq::Ensure(..)) && matches!(out.last(), Some(BrainReq::Ensure(..))) {
+            out.pop();
+        }
+        out.push(r);
+    }
+    out
 }
 
 /// The brain manager on its own thread: starting a brain can take up to a
@@ -429,10 +467,14 @@ impl BrainService {
         let join = std::thread::Builder::new()
             .name("freefall-brain".into())
             .spawn(move || {
-                while let Ok(req) = rx.recv() {
-                    match req {
-                        BrainReq::Ensure(ticket, spec) => done((ticket, manager.ensure(&spec))),
-                        BrainReq::Stop => manager.stop(),
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    batch.extend(rx.try_iter());
+                    for req in coalesce(batch) {
+                        match req {
+                            BrainReq::Ensure(ticket, spec) => done((ticket, manager.ensure_checked(&spec))),
+                            BrainReq::Stop => manager.stop(),
+                        }
                     }
                 }
                 manager.stop();
@@ -795,6 +837,41 @@ mod tests {
             self.0.lock().unwrap().push(launch.args);
             Ok(Box::new(FakeChild))
         }
+    }
+
+    #[test]
+    fn queued_brain_starts_merge_to_the_newest() {
+        let e = |t: u64| BrainReq::Ensure(t, brain_spec(&settings()));
+        assert_eq!(coalesce(vec![e(1), e(2), e(3)]), vec![e(3)], "one start, the newest");
+        assert_eq!(
+            coalesce(vec![e(1), e(2), BrainReq::Stop, e(3), e(4)]),
+            vec![e(2), BrainReq::Stop, e(4)],
+            "a Stop keeps its place"
+        );
+        assert_eq!(coalesce(vec![BrainReq::Stop]), vec![BrainReq::Stop]);
+    }
+
+    #[test]
+    fn one_revive_at_a_time_and_only_launches_count_against_an_update() {
+        let mut revive = Some(5);
+        assert!(!revive_answered(&mut revive, 4), "an older answer");
+        assert_eq!(revive, Some(5), "still in flight");
+        assert!(revive_answered(&mut revive, 5));
+        assert_eq!(revive, None);
+        let mut revive = Some(5);
+        assert!(!revive_answered(&mut revive, 7), "a newer start replaced it");
+        assert_eq!(revive, None, "never left pending");
+        let launched = StartFailure {
+            reason: "exited".into(),
+            launched: true,
+        };
+        let port = StartFailure {
+            reason: "port used".into(),
+            launched: false,
+        };
+        assert!(counts_against_update(&launched, false));
+        assert!(!counts_against_update(&launched, true), "a revive's retry");
+        assert!(!counts_against_update(&port, false), "a foreign listener");
     }
 
     #[test]

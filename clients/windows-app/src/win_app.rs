@@ -185,6 +185,8 @@ struct App {
     /// The brain check a lost session asked for (its ticket), and when.
     revive: Option<u64>,
     revive_at: u64,
+    /// The "go back to the last version" notice was shown (once per run).
+    rollback_offered: bool,
     /// Background jobs' results for the UI thread.
     jobs: Queue<Job>,
     /// The app notes (`freefall notes --json list`), read off the UI
@@ -490,6 +492,7 @@ impl App {
             menu_open: false,
             revive: None,
             revive_at: 0,
+            rollback_offered: false,
             jobs: queue(),
             notes: None,
             notes_loading: false,
@@ -537,7 +540,9 @@ impl App {
     fn revive_brain(&mut self) {
         let s = self.settings();
         let now = now();
-        if !app::should_revive(&s, self.conn.as_ref(), now, self.revive_at) {
+        // One revive in flight at most: each Unreachable would queue another
+        // start behind a hanging one.
+        if self.revive.is_some() || !app::should_revive(&s, self.conn.as_ref(), now, self.revive_at) {
             return;
         }
         self.revive_at = now;
@@ -547,10 +552,11 @@ impl App {
     }
 
     fn on_brain(&mut self, (ticket, r): BrainAnswer) {
+        // Before the stale check: an answer that replaced the revive ends it.
+        let revive = app::revive_answered(&mut self.revive, ticket);
         if self.brain.as_ref().is_some_and(|b| b.latest() != ticket) {
             return; // an older start: a newer one is on its way
         }
-        let revive = self.revive.take() == Some(ticket);
         match r {
             Ok((url, token, _)) if revive && !app::revive_needs_connect(self.conn.as_ref(), &url, &token) => {
                 // Alive: the session's own retries carry on.
@@ -565,9 +571,11 @@ impl App {
                 self.conn = Some((url, token));
                 self.connect();
             }
-            Err(e) => {
-                self.brain_health(false);
-                let reason = crate::host::plain_reason(&e);
+            Err(f) => {
+                if app::counts_against_update(&f, revive) {
+                    self.brain_health(false);
+                }
+                let reason = crate::host::plain_reason(&f.reason);
                 self.model
                     .apply(&HostEvent::Status(ConnStatus::Unreachable(reason)), now());
                 self.refresh();
@@ -1417,7 +1425,9 @@ impl App {
     /// How the app's brain started after an update (rollback health).
     fn brain_health(&mut self, ok: bool) {
         let health = self.installer.record_brain(ok, system::updates::CURRENT);
-        if let system::updates::Health::OfferRollback(v) = health {
+        if let system::updates::Health::OfferRollback(v) = health
+            && !std::mem::replace(&mut self.rollback_offered, true)
+        {
             self.notice(&format!(
                 "Freefall's brain failed to start twice since the update. Go back to Freefall {v} from the tray menu."
             ));

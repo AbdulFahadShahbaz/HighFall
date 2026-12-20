@@ -147,6 +147,24 @@ pub trait BrainLauncher: Send {
     fn start(&mut self, launch: Launch) -> Result<Box<dyn BrainChild>, String>;
 }
 
+/// Why no brain came up. `launched`: the app's own brain was started and
+/// died or never listened, the only failure that counts against an update
+/// (not a foreign listener on the port, a bad URL, and the like).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartFailure {
+    pub reason: String,
+    pub launched: bool,
+}
+
+impl StartFailure {
+    fn before_launch(reason: String) -> Self {
+        StartFailure {
+            reason,
+            launched: false,
+        }
+    }
+}
+
 struct Running {
     spec: BrainSpec,
     fp: u64,
@@ -217,6 +235,12 @@ impl BrainManager {
     /// URL to connect to, the owner token the session proves (None: a brain
     /// this app did not start) and notes for the user.
     pub fn ensure(&mut self, spec: &BrainSpec) -> Result<(String, Option<String>, Vec<String>), String> {
+        self.ensure_checked(spec).map_err(|f| f.reason)
+    }
+
+    /// [`ensure`](Self::ensure), saying whether a failure was a launch of
+    /// the app's own brain.
+    pub fn ensure_checked(&mut self, spec: &BrainSpec) -> Result<(String, Option<String>, Vec<String>), StartFailure> {
         let keys = self.keys(&spec.key_accounts);
         let fp = fingerprint(&keys);
         if let Some(r) = self.running.as_mut() {
@@ -225,15 +249,15 @@ impl BrainManager {
             }
             self.stop();
         }
-        let asked = loopback_addr(&spec.url)?;
+        let asked = loopback_addr(&spec.url).map_err(StartFailure::before_launch)?;
         let Some(python) = self.launcher.python(&self.exe) else {
             return Ok((spec.url.clone(), None, vec![NO_BUNDLED_BRAIN.into()]));
         };
-        let (addr, moved) = match self.launcher.place(asked)? {
-            Place::Use(a) => return Err(foreign_listener_note(a)),
+        let (addr, moved) = match self.launcher.place(asked).map_err(StartFailure::before_launch)? {
+            Place::Use(a) => return Err(StartFailure::before_launch(foreign_listener_note(a))),
             Place::Start { addr, moved } => (addr, moved),
         };
-        let token = owner::random_hex()?;
+        let token = owner::random_hex().map_err(StartFailure::before_launch)?;
         let launch = Launch {
             python,
             addr,
@@ -243,7 +267,10 @@ impl BrainManager {
             log: self.log_dir.join(LOG_NAME),
             wait: self.wait,
         };
-        let child = self.launcher.start(launch)?;
+        let child = self
+            .launcher
+            .start(launch)
+            .map_err(|reason| StartFailure { reason, launched: true })?;
         let mut notes: Vec<String> = moved.into_iter().collect();
         notes.extend(child.notes());
         let url = owner::url(addr);
@@ -569,6 +596,8 @@ mod tests {
         launches: Arc<Mutex<Vec<Launch>>>,
         stops: Arc<Mutex<u32>>,
         last_alive: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        /// The next starts fail (the brain never listened).
+        fail: Arc<AtomicBool>,
     }
 
     struct FakeLauncher {
@@ -585,6 +614,9 @@ mod tests {
         }
         fn start(&mut self, launch: Launch) -> Result<Box<dyn BrainChild>, String> {
             self.seen.launches.lock().unwrap().push(launch);
+            if self.seen.fail.load(Ordering::SeqCst) {
+                return Err("the brain exited before it listened".into());
+            }
             let alive = Arc::new(AtomicBool::new(true));
             *self.seen.last_alive.lock().unwrap() = Some(alive.clone());
             Ok(Box::new(FakeChild {
@@ -758,6 +790,10 @@ mod tests {
         let (mut m, seen, _) = manager(Place::Use(addr(8765)), true);
         let err = m.ensure(&spec()).unwrap_err();
         assert!(err.contains("did not start is using port 8765"), "{err}");
+        assert!(
+            !m.ensure_checked(&spec()).unwrap_err().launched,
+            "a foreign listener is not a failed start of the update"
+        );
         assert!(seen.launches.lock().unwrap().is_empty());
         let (mut m, _, _) = manager(Place::Use(addr(8765)), false);
         let (url, token, notes) = m.ensure(&spec()).unwrap();
@@ -767,5 +803,25 @@ mod tests {
         let mut bad = spec();
         bad.url = "ws://10.0.0.1:8765/v1/session".into();
         assert!(m.ensure(&bad).is_err(), "only a brain on this computer");
+        assert!(
+            !m.ensure_checked(&bad).unwrap_err().launched,
+            "a bad URL launches nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_launch_that_dies_counts_as_launched() {
+        let (mut m, seen, _) = manager(
+            Place::Start {
+                addr: addr(8765),
+                moved: None,
+            },
+            true,
+        );
+        seen.fail.store(true, Ordering::SeqCst);
+        let f = m.ensure_checked(&spec()).unwrap_err();
+        assert!(f.launched && f.reason.contains("before it listened"), "{f:?}");
+        seen.fail.store(false, Ordering::SeqCst);
+        assert!(m.ensure_checked(&spec()).is_ok());
     }
 }
