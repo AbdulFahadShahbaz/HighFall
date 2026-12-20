@@ -622,6 +622,26 @@ def test_the_start_menu_is_the_windows_key_on_windows(text):
     # Elsewhere it is an app name, and "open the start page" is not the menu.
     assert instant.match("open the start menu", platform="linux").kind == "open"
     assert instant.match("open the start page", platform="windows").kind == "open"
+    assert instant.match("go to the start", platform="windows") is None, "the top of a document"
+
+
+def test_the_start_menu_in_drive_presses_the_windows_key(monkeypatch):
+    NoNetwork(monkeypatch)
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client("drive", platform="windows") as (ws, s):
+            await send(ws, "input.text.append", text="open the start menu")
+            safety = await until(ws, "computer.safety.finished")
+            assert safety["outcome"] == "allow", safety
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press win" and c["mode"] == "drive"
+            await ack(ws, c)
+            done = await until(ws, "task.updated", state="done")
+            assert done["title"] == "open the start menu"
+            await asyncio.wait_for(s.job, 1)
+
+    asyncio.run(run())
 
 
 def test_the_start_menu_in_background_says_drive_is_needed(monkeypatch):

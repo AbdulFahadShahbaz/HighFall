@@ -53,8 +53,9 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
-# "open the start menu", "show start", "open start": the Windows key.
-_START_MENU = re.compile(r"(?:open|show|bring\s+up|go\s+to)\s+(?:the\s+)?start(?:\s+menu)?", re.I)
+# "open the start menu", "show the start menu", "open start": the Windows
+# key. Not "go to the start" (the top of a document) or "show start" alone.
+_START_MENU = re.compile(r"(?:(?:open|show|bring\s+up)\s+(?:the\s+)?start\s+menu|open\s+start)", re.I)
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
