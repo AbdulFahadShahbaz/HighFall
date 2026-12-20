@@ -202,6 +202,7 @@ struct App {
     /// "Use my ChatGPT plan" in progress: its Stop and the sign-in page
     /// Codex printed.
     chatgpt: Option<(crate::host::Cancel, Arc<Mutex<Option<String>>>)>,
+    first_look_running: bool,
 }
 
 /// How long `speech-model status|remove` may take.
@@ -496,6 +497,7 @@ impl App {
             speech_cancel: None,
             speech_checked: false,
             chatgpt: None,
+            first_look_running: false,
         };
         app.apply_shortcuts(&s);
         app.refresh_recent();
@@ -1372,6 +1374,37 @@ impl App {
         Ok(Some(store::agent_cli::SignIn::Unchecked.summary().to_string() + "\u{2026}"))
     }
 
+    /// The first look (onboarding's agent page): its own brain with the
+    /// Demo model and no keys, a session that captures nothing, in Dry
+    /// run, on a job thread; the agent page shows what it planned.
+    fn first_look(&mut self) -> Result<(), String> {
+        let s = self.settings();
+        let open = !matches!(self.handle.status(), ConnStatus::Off);
+        if !pages::onboarding::OnboardingFlow::first_look_allowed(s.auto_start_brain, &s.brain_url, open) {
+            return Err("The first look needs Freefall to start its own brain on this PC, with no session open (Settings > Models).".into());
+        }
+        if self.first_look_running {
+            return Err("The first look is already running.".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let logs = store::paths().logs;
+        self.first_look_running = true;
+        spawn_job(
+            &self.jobs,
+            self.hwnd,
+            move || system::first_look::run_with_own_brain(exe, logs, &|| false),
+            |r| {
+                with_app(|a| a.first_look_running = false);
+                let line = match r {
+                    Ok(d) => system::first_look::summary(&d),
+                    Err(e) => e,
+                };
+                pages::background_done(Some(&line));
+            },
+        );
+        Ok(())
+    }
+
     /// How the app's brain started after an update (rollback health).
     fn brain_health(&mut self, ok: bool) {
         let health = self.installer.record_brain(ok, system::updates::CURRENT);
@@ -2062,7 +2095,7 @@ impl PagesHost for AppPages {
     }
 
     fn first_look(&self) -> Result<(), String> {
-        Err("The first look needs a running session; the practice below shows the same on your screen.".into())
+        with_app(|a| a.first_look()).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))
     }
 
     fn practice(&self, text: &str) -> Result<(), String> {

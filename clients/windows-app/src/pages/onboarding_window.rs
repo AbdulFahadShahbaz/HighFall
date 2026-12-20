@@ -439,7 +439,7 @@ impl Onboarding {
             }
             ID_FIRST_LOOK => {
                 let line = match self.host.first_look() {
-                    Ok(()) => "Watch the screen: Freefall plans the scroll without touching anything.".to_string(),
+                    Ok(()) => "Starting a brain with the Demo model for the first look\u{2026}".to_string(),
                     Err(e) => e,
                 };
                 self.status(hwnd, &line);

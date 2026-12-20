@@ -16,6 +16,7 @@
 //! - [`minimal_dumps`]: crash dumps without heap (F37).
 
 pub mod elevation;
+pub mod first_look;
 pub mod seams;
 pub mod self_test;
 pub mod shot;
