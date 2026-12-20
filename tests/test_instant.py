@@ -310,7 +310,7 @@ class NoNetwork:
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **cfg):
+async def client(mode="dry-run", platform=None, **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
@@ -325,6 +325,7 @@ async def client(mode="dry-run", **cfg):
                 drive_consent=True,
                 **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
+                **({"platform": platform} if platform else {}),
             )
             await until(ws, "computer.label.updated", label="Listening")
             await ws.send(frame())
@@ -609,3 +610,33 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+@pytest.mark.parametrize("text", ["open the start menu", "Open Start.", "show the Start menu", "bring up start menu"])
+def test_the_start_menu_is_the_windows_key_on_windows(text):
+    # The user's request: `open "start menu"` finds no such app on Windows.
+    intent = instant.match(text, platform="windows")
+    assert intent is not None and intent.kind == "press" and intent.keys == ("win",)
+    assert instant.plan(intent, 1280, 720, None) == ["press win"]
+    assert parse_line("press win").verb == "press"
+    # Elsewhere it is an app name, and "open the start page" is not the menu.
+    assert instant.match("open the start menu", platform="linux").kind == "open"
+    assert instant.match("open the start page", platform="windows").kind == "open"
+
+
+def test_the_start_menu_in_background_says_drive_is_needed(monkeypatch):
+    # Not "blocked by the safety gate": the Windows key is a system key, and
+    # Background keys reach only the picked app. The app offers Drive.
+    NoNetwork(monkeypatch)
+    as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            await send(ws, "input.text.append", text="open the start menu")
+            err = await until(ws, "error", code="instant")
+            assert "did not run" in err["message"] and "need Drive mode" in err["message"], err
+            assert "safety gate" not in err["message"]
+            await asyncio.wait_for(s.job, 1)
+            assert not s.acted
+
+    asyncio.run(run())

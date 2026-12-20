@@ -53,6 +53,8 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
+# "open the start menu", "show start", "open start": the Windows key.
+_START_MENU = re.compile(r"(?:open|show|bring\s+up|go\s+to)\s+(?:the\s+)?start(?:\s+menu)?", re.I)
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
@@ -274,6 +276,11 @@ def match(
         if not body or len(body) > MAX_TYPE_CHARS or "\n" in body or not body.isprintable():
             return None
         return Intent("type", text=body)
+
+    # The Start menu is a key on Windows, not an app: `open "start menu"`
+    # finds nothing there. It is the Windows key alone (Drive mode).
+    if resolve_platform(platform) == "windows" and _START_MENU.fullmatch(low):
+        return Intent("press", keys=("win",))
 
     if verb == "open" and rest:
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()

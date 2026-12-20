@@ -1376,6 +1376,10 @@ class Session:
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
+        # A system key (the Windows key, the app switcher) in Background,
+        # where keys reach only the app in front: not a safety block.
+        "background_mode": "in Background mode keys reach only the app you picked, so system keys such as "
+        "the Windows key need Drive mode",
     }
     # An instant scroll the app accepted, but the screen did not show it.
     SCROLL_NOT_SEEN = {
@@ -1445,6 +1449,8 @@ class Session:
                     else (
                         "guide_mode"
                         if failed and b.cfg.guide
+                        else "background_mode"
+                        if failed and any(c.endswith("(refused: background mode)") for c in b.confirmed)
                         else "blocked by the safety gate"
                         if failed
                         else "stopped"
