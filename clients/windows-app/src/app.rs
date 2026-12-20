@@ -318,6 +318,13 @@ pub fn turn_live_on(kept_local: bool, steps: &mut dyn LiveOnSteps) {
     }
 }
 
+/// The toast for a confirmation when no overlay can show the pill: a toast
+/// has no button, and a timeout or a stop never approves, so it says the
+/// step will be declined (the user can ask again).
+pub fn confirm_without_pill(summary: &str) -> String {
+    format!("{summary} Freefall cannot show its Allow button right now, so this step will be declined.")
+}
+
 /// A key edge from the low-level hook while the confirmation pill is up:
 /// Some(false) for Esc (a no). Never a yes: the hook hears keys typed in
 /// every app, so a Return meant for a chat or an editor must not approve
@@ -780,6 +787,12 @@ mod tests {
         };
         turn_live_on(true, &mut local);
         assert_eq!(local.log, vec!["start"]);
+    }
+
+    #[test]
+    fn a_confirmation_without_a_pill_says_it_is_declined() {
+        let t = confirm_without_pill("Send the email?");
+        assert!(t.starts_with("Send the email?") && t.contains("declined"), "{t}");
     }
 
     #[test]

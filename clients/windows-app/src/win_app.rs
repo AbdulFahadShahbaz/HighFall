@@ -368,15 +368,7 @@ impl App {
         // The overlay first: the session's draw gate shares its drawings.
         let overlay_q: Rc<RefCell<VecDeque<HostCommand>>> = Rc::new(RefCell::new(VecDeque::new()));
         let q = overlay_q.clone();
-        let overlay = Overlay::with_shared(
-            Box::new(move |c| {
-                q.borrow_mut().push_back(c);
-                wake(target, WM_APP_OVERLAY);
-            }),
-            DrawShared::new(),
-            OverlayPrefs::from_settings(&store.settings()),
-        )
-        .ok();
+        let overlay = make_overlay(target, q, DrawShared::new(), &store.settings()).ok();
         if let Some(o) = overlay.as_ref() {
             share_look(o, &store.settings());
         }
@@ -776,8 +768,22 @@ impl App {
             match fx {
                 Effect::Speak(_) => {} // spoken by the voice package from the same event
                 Effect::ShowConfirm(p) => {
-                    if !s.show_buddy || self.overlay.is_none() {
-                        let _ = crate::shell::notify::toast("Freefall asks", &p.summary);
+                    // The pill (with Now and Cancel) shows whenever the
+                    // overlay is up, the companion hidden or not, as on the
+                    // Mac. No overlay (it failed at startup): try once more,
+                    // so the user has something to click.
+                    if self.overlay.is_none()
+                        && let Ok(o) = make_overlay(self.hwnd.0 as isize, self.overlay_q.clone(), DrawShared::new(), &s)
+                    {
+                        share_look(&o, &s);
+                        self.overlay = Some(o);
+                        self.apply_visibility(&s);
+                        if let Some(o) = self.overlay.as_mut() {
+                            o.on_host_event(&e);
+                        }
+                    }
+                    if self.overlay.is_none() {
+                        let _ = crate::shell::notify::toast("Freefall asks", &app::confirm_without_pill(&p.summary));
                     }
                 }
                 Effect::Notice(n) => self.notice(&n),
@@ -1536,6 +1542,23 @@ fn recipients_for(info: &SessionInfo, url: Option<&str>) -> (Vec<String>, String
 }
 
 /// The look the gate checks `style` lines against (their contrast).
+/// The overlay (companion, pills, drawings); its commands go to `q`.
+fn make_overlay(
+    target: isize,
+    q: Rc<RefCell<VecDeque<HostCommand>>>,
+    shared: Arc<DrawShared>,
+    s: &AppSettings,
+) -> Result<Overlay, String> {
+    Overlay::with_shared(
+        Box::new(move |c| {
+            q.borrow_mut().push_back(c);
+            wake(target, WM_APP_OVERLAY);
+        }),
+        shared,
+        OverlayPrefs::from_settings(s),
+    )
+}
+
 fn share_look(o: &Overlay, s: &AppSettings) {
     use crate::pages::settings_panes::style_color;
     o.shared()
