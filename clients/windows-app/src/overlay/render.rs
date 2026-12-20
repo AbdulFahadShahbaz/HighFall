@@ -211,7 +211,14 @@ pub struct Canvas {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u32>,
+    /// Distance evaluations so far (cost accounting for tests).
+    pub evals: u64,
+    /// Per-pixel coverage of the stroke being drawn (all zero between calls).
+    scratch: Vec<u8>,
 }
+
+/// Tile edge for skipping empty and full areas of a distance field.
+const TILE: i64 = 8;
 
 fn clamp01(v: f64) -> f64 {
     v.clamp(0.0, 1.0)
@@ -223,6 +230,8 @@ impl Canvas {
             w,
             h,
             px: vec![0; w * h],
+            evals: 0,
+            scratch: vec![],
         }
     }
 
@@ -264,19 +273,58 @@ impl Canvas {
     }
 
     /// Paint by signed distance (negative inside) over `bbox` (canvas px).
+    /// `d` must not grow faster than the true distance (1-Lipschitz):
+    /// 8x8 tiles whose centre is farther than their half-diagonal from the
+    /// edge are skipped (outside) or filled solid (inside) without per-pixel
+    /// work, so big outlines and fills cost their edge, not their area.
     pub fn sdf(&mut self, bbox: [f64; 4], c: Rgba, d: impl Fn(f64, f64) -> f64) {
+        let Some((x0, y0, x1, y1)) = self.clip(bbox) else {
+            return;
+        };
+        let mut ty = y0;
+        while ty < y1 {
+            let ty1 = (ty + TILE).min(y1);
+            let mut tx = x0;
+            while tx < x1 {
+                let tx1 = (tx + TILE).min(x1);
+                let (cx, cy) = ((tx + tx1) as f64 / 2.0, (ty + ty1) as f64 / 2.0);
+                let reach = ((tx1 - tx) as f64).hypot((ty1 - ty) as f64) / 2.0 + 0.5;
+                self.evals += 1;
+                let dc = d(cx, cy);
+                if dc > reach {
+                    tx = tx1;
+                    continue;
+                }
+                let solid = dc < -reach;
+                for y in ty..ty1 {
+                    for x in tx..tx1 {
+                        let cov = if solid {
+                            1.0
+                        } else {
+                            self.evals += 1;
+                            clamp01(0.5 - d(x as f64 + 0.5, y as f64 + 0.5))
+                        };
+                        if cov > 0.0 {
+                            self.blend(x, y, c, cov);
+                        }
+                    }
+                }
+                tx = tx1;
+            }
+            ty = ty1;
+        }
+    }
+
+    /// `bbox` clipped to the canvas, in whole pixels.
+    fn clip(&self, bbox: [f64; 4]) -> Option<(i64, i64, i64, i64)> {
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let x0 = (bbox[0].floor() as i64).max(0);
         let y0 = (bbox[1].floor() as i64).max(0);
         let x1 = ((bbox[0] + bbox[2]).ceil() as i64).min(self.w as i64);
         let y1 = ((bbox[1] + bbox[3]).ceil() as i64).min(self.h as i64);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let cov = clamp01(0.5 - d(x as f64 + 0.5, y as f64 + 0.5));
-                if cov > 0.0 {
-                    self.blend(x, y, c, cov);
-                }
-            }
-        }
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
     }
 
     pub fn fill_circle(&mut self, cx: f64, cy: f64, r: f64, c: Rgba) {
@@ -317,15 +365,78 @@ impl Canvas {
     }
 
     /// A round-capped polyline.
+    /// A round-capped polyline. Each segment is rasterised over its own
+    /// tiles into a coverage mask (max, so joints do not double the alpha),
+    /// then the touched tiles are composited once: the cost follows the
+    /// stroke's length, not its bounding box.
     pub fn stroke_polyline(&mut self, pts: &[(f64, f64)], width: f64, c: Rgba) {
-        let Some(b) = hit_test::bounding(pts) else { return };
+        if pts.is_empty() || self.w == 0 || self.h == 0 {
+            return;
+        }
         let half = width / 2.0;
-        // Segment by segment keeps the per-pixel work bounded; overlapping
-        // caps of one stroke would double the alpha, so take the minimum
-        // distance over the whole path in one pass instead.
-        self.sdf(hit_test::inflate(b, half + 1.0), c, |x, y| {
-            hit_test::dist_to_polyline((x, y), pts) - half
-        });
+        if self.scratch.len() < self.w * self.h {
+            self.scratch = vec![0; self.w * self.h];
+        }
+        let segs: Vec<((f64, f64), (f64, f64))> = if pts.len() == 1 {
+            vec![(pts[0], pts[0])]
+        } else {
+            pts.windows(2).map(|w| (w[0], w[1])).collect()
+        };
+        let tiles_x = (self.w as i64 + TILE - 1) / TILE;
+        let mut touched: Vec<i64> = vec![];
+        for (a, b) in segs {
+            let Some(bb) = hit_test::bounding(&[a, b]) else {
+                continue;
+            };
+            let Some((x0, y0, x1, y1)) = self.clip(hit_test::inflate(bb, half + 1.0)) else {
+                continue;
+            };
+            // Tiles aligned to the canvas grid, so a tile is composited once.
+            let mut ty = y0 / TILE * TILE;
+            while ty < y1 {
+                let mut tx = x0 / TILE * TILE;
+                while tx < x1 {
+                    let (tx1, ty1) = ((tx + TILE).min(self.w as i64), (ty + TILE).min(self.h as i64));
+                    let (cx, cy) = ((tx + tx1) as f64 / 2.0, (ty + ty1) as f64 / 2.0);
+                    let reach = ((tx1 - tx) as f64).hypot((ty1 - ty) as f64) / 2.0 + 0.5;
+                    self.evals += 1;
+                    if hit_test::dist_to_segment((cx, cy), a, b) - half <= reach {
+                        let mut any = false;
+                        for y in ty..ty1 {
+                            for x in tx..tx1 {
+                                self.evals += 1;
+                                let d = hit_test::dist_to_segment((x as f64 + 0.5, y as f64 + 0.5), a, b) - half;
+                                let cov = (clamp01(0.5 - d) * 255.0).round() as u8;
+                                if cov > 0 {
+                                    let i = y as usize * self.w + x as usize;
+                                    self.scratch[i] = self.scratch[i].max(cov);
+                                    any = true;
+                                }
+                            }
+                        }
+                        if any {
+                            touched.push((ty / TILE) * tiles_x + tx / TILE);
+                        }
+                    }
+                    tx += TILE;
+                }
+                ty += TILE;
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        for t in touched {
+            let (tx, ty) = ((t % tiles_x) * TILE, (t / tiles_x) * TILE);
+            for y in ty..(ty + TILE).min(self.h as i64) {
+                for x in tx..(tx + TILE).min(self.w as i64) {
+                    let i = y as usize * self.w + x as usize;
+                    let v = std::mem::take(&mut self.scratch[i]);
+                    if v > 0 {
+                        self.blend(x, y, c, v as f64 / 255.0);
+                    }
+                }
+            }
+        }
     }
 
     pub fn fill_polygon(&mut self, pts: &[(f64, f64)], c: Rgba) {
@@ -471,6 +582,8 @@ pub struct Ctx<'a> {
     pub palette: &'a Palette,
     pub text: &'a dyn TextRaster,
     pub reduce_motion: bool,
+    /// Where cards must stay (global pixels): the monitor, or None.
+    pub bounds: Option<[f64; 4]>,
 }
 
 impl Ctx<'_> {
@@ -635,21 +748,24 @@ pub fn paint_pill(cv: &mut Canvas, l: &PillLayout, ctx: &Ctx, hover: Option<Pill
 }
 
 /// The say or transcript bubble at `at` (its top-left), at most `max_w` wide.
+/// The bubble's lines, line height and size.
+pub fn bubble_layout(tr: &dyn TextRaster, text: &str, max_w: f64, s: f64) -> (Vec<String>, f64, (f64, f64)) {
+    let px = 13.5 * s;
+    let mut lines = wrap(tr, text, px, false, max_w - 24.0 * s);
+    lines.truncate(6);
+    let lh = tr.measure("Ag", px, false).1;
+    let w = lines.iter().map(|l| tr.measure(l, px, false).0).fold(0.0, f64::max) + 24.0 * s;
+    let h = lh * lines.len() as f64 + 16.0 * s;
+    (lines, lh, (w, h))
+}
+
 pub fn paint_bubble(cv: &mut Canvas, text: &str, opacity: f64, at: (f64, f64), max_w: f64, ctx: &Ctx) {
     if text.is_empty() || opacity <= 0.0 {
         return;
     }
     let s = ctx.scale;
     let px = 13.5 * s;
-    let lines = wrap(ctx.text, text, px, false, max_w - 24.0 * s);
-    let lines = &lines[..lines.len().min(6)];
-    let lh = ctx.text.measure("Ag", px, false).1;
-    let w = lines
-        .iter()
-        .map(|l| ctx.text.measure(l, px, false).0)
-        .fold(0.0, f64::max)
-        + 24.0 * s;
-    let h = lh * lines.len() as f64 + 16.0 * s;
+    let (lines, lh, (w, h)) = bubble_layout(ctx.text, text, max_w, s);
     let r = [at.0, at.1, w, h];
     let p = ctx.palette;
     cv.fill_round_rect(r, 14.0 * s, p.surface.alpha(opacity));
@@ -776,7 +892,11 @@ pub fn paint_drawing(cv: &mut Canvas, item: &DrawItem, now_ms: u64, ctx: &Ctx) {
                     .fold(0.0, f64::max)
                     + 24.0 * s;
                 let h = lh * lines.len() as f64 + 20.0 * s;
-                let cr = [anchor.0, anchor.1, w, h];
+                let mut cr = [anchor.0, anchor.1, w, h];
+                if let Some(b) = ctx.bounds {
+                    let (lx, ly) = ctx.local((b[0], b[1]));
+                    cr = hit_test::clamp_into(cr, [lx, ly, b[2], b[3]]);
+                }
                 cv.fill_round_rect([cr[0], cr[1] + 3.0 * s, w, h], 10.0 * s, Rgba::hex(0).alpha(0.12 * o));
                 cv.fill_round_rect(cr, 10.0 * s, p.surface.alpha(o));
                 cv.fill_round_rect([cr[0], cr[1], 4.0 * s, h], 2.0 * s, col);
@@ -842,7 +962,64 @@ mod tests {
             palette: p,
             text: &BlockText,
             reduce_motion: true,
+            bounds: None,
         }
+    }
+
+    #[test]
+    fn a_full_screen_stroke_costs_its_length_not_its_area() {
+        // 48 points zig-zagging across a 4K screen, smoothed as `stroke` is.
+        let pts: Vec<(f64, f64)> = (0..48)
+            .map(|i| (i as f64 * 80.0, if i % 2 == 0 { 20.0 } else { 2140.0 }))
+            .collect();
+        let path = smooth(&pts, 8);
+        assert!(path.len() > 300);
+        let mut c = Canvas::new(3840, 2160);
+        c.stroke_polyline(&path, 6.0, Rgba::hex(0xFF0000));
+        assert!(c.painted() > 100_000, "drawn: {}", c.painted());
+        // The bounding box alone is 8.3M pixels times 376 segments.
+        assert!(c.evals < 6_000_000, "evaluations: {}", c.evals);
+        assert!(c.scratch.iter().all(|v| *v == 0), "the mask is left clean");
+        // A big outline costs its edge.
+        let mut c = Canvas::new(3840, 2160);
+        c.stroke_round_rect([10.0, 10.0, 3800.0, 2100.0], 6.0, 3.0, Rgba::hex(0xFF0000));
+        assert!(c.evals < 1_000_000, "evaluations: {}", c.evals);
+        assert_eq!(c.at(1900, 1000).0, 0);
+        // Joints never double the alpha.
+        let mut c = Canvas::new(40, 40);
+        c.stroke_polyline(
+            &[(5.0, 20.0), (20.0, 20.0), (35.0, 20.0)],
+            4.0,
+            Rgba::hex(0xFF0000).alpha(0.5),
+        );
+        assert_eq!(c.at(20, 20).0, c.at(10, 20).0);
+    }
+
+    #[test]
+    fn cards_stay_inside_their_bounds() {
+        let pal = Palette::new(false, false, None, None);
+        let item = DrawItem {
+            key: "k".into(),
+            name: None,
+            keep: true,
+            placed: Placed {
+                shape: "answer".into(),
+                anchor: [190.0, 90.0],
+                text: Some("A long answer that wraps onto a few lines of text".into()),
+                ..Placed::default()
+            },
+            hwnd: None,
+            start_ms: 0,
+            until_ms: u64::MAX,
+        };
+        let mut c = Canvas::new(200, 100);
+        let mut cx = ctx(&pal);
+        cx.bounds = Some([0.0, 0.0, 200.0, 100.0]);
+        paint_drawing(&mut c, &item, 1_000, &cx);
+        assert!(
+            c.at(5, 5).0 > 0 || c.at(5, 50).0 > 0,
+            "moved left and up into the canvas"
+        );
     }
 
     #[test]

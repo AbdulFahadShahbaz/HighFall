@@ -39,6 +39,9 @@ pub const SECURE: &str = "draw_secure_field: never drawn over a password field";
 pub struct DrawShared {
     pub store: Mutex<DrawStore>,
     paused: AtomicBool,
+    /// Keys of the gate's drawings, unique for the store's lifetime (every
+    /// gate made for this store, across reconnects).
+    seq: AtomicU64,
 }
 
 impl DrawShared {
@@ -58,6 +61,10 @@ impl DrawShared {
     pub fn set_paused(&self, p: bool) {
         self.paused.store(p, Ordering::SeqCst);
     }
+
+    pub fn next_key(&self) -> String {
+        format!("g{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1)
+    }
 }
 
 /// Global rect `[x, y, w, h]` -> whether it covers a password field.
@@ -74,7 +81,6 @@ pub struct DrawGate {
     secure: Option<SecureCheck>,
     window_at: Option<WindowAt>,
     pointer: Option<PointerAt>,
-    seq: AtomicU64,
 }
 
 /// The base shape of a verb (`el_box` -> `box`; aliases resolved).
@@ -547,7 +553,6 @@ impl DrawGate {
             secure: None,
             window_at: None,
             pointer: None,
-            seq: AtomicU64::new(0),
         }
     }
 
@@ -611,7 +616,7 @@ impl DrawGate {
             }
         }
         placed.draw_ms = draw_ms(&shape, &placed.pts(), num(&args, "speed"));
-        placed.key = format!("g{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        placed.key = self.shared.next_key();
         let centre = (
             placed.rect[0] + placed.rect[2] / 2.0,
             placed.rect[1] + placed.rect[3] / 2.0,
@@ -640,6 +645,50 @@ impl DrawGate {
     }
 }
 
+impl DrawGate {
+    /// A point on an element outlines it; a point's label is drawn under
+    /// the companion (Mac `ClientSession.show`). Best effort: a full store
+    /// just leaves them out.
+    fn point_marks(&mut self, at: GlobalPoint, el: Option<[f64; 4]>, label: Option<String>) {
+        let now = self.clock.now_ms();
+        let mut below = at.y + 34.0;
+        let mut ops = vec![];
+        if let Some(r) = el.filter(|r| r[2] > 2.0 && r[3] > 2.0) {
+            let rect = [r[0] - 4.0, r[1] - 4.0, r[2] + 8.0, r[3] + 8.0];
+            below = below.max(r[1] + r[3] + 8.0);
+            ops.push(self.mark("box", rect, [rect[0] + rect[2] / 2.0, rect[1] + rect[3]], None));
+        }
+        if let Some(t) = label {
+            ops.push(self.mark("label", [at.x, at.y, 0.0, 0.0], [at.x, below], Some(t)));
+        }
+        for op in ops {
+            if self.shared.store().apply(op.clone(), now).is_ok() {
+                self.sink.post(HostEvent::Draw(op));
+            }
+        }
+    }
+
+    fn mark(&self, shape: &str, rect: [f64; 4], anchor: [f64; 2], text: Option<String>) -> DrawOp {
+        let placed = Placed {
+            shape: shape.into(),
+            rect,
+            anchor,
+            text,
+            draw_ms: 450,
+            key: self.shared.next_key(),
+            ..Placed::default()
+        };
+        DrawOp::Add {
+            id: None,
+            verb: shape.into(),
+            args: serde_json::to_value(&placed).unwrap_or_default(),
+            rect,
+            keep: false,
+            anchor: None,
+        }
+    }
+}
+
 impl CoreOverlay for DrawGate {
     fn line(
         &mut self,
@@ -649,21 +698,27 @@ impl CoreOverlay for DrawGate {
         element: Option<[f64; 4]>,
         _mode: Mode,
     ) -> Result<&'static str, String> {
-        if self.shared.paused() {
-            return Err(PAUSED.into());
-        }
+        // As the Mac: a point (the companion flies) and clear still work
+        // while drawing is paused; drawings are refused.
         if verb == "point" {
-            let (at, label) = parse_point(line, mapping, element.map(|r| frame_rect(mapping, r)))?;
+            let el = element.map(|r| frame_rect(mapping, r));
+            let (at, label) = parse_point(line, mapping, el)?;
             self.sink.post(HostEvent::Draw(DrawOp::Point {
                 at,
-                label,
+                label: label.clone(),
                 hold_ms: POINT_HOLD_MS,
             }));
+            if !self.shared.paused() {
+                self.point_marks(at, el, label);
+            }
             return Ok("overlay");
         }
         if base_verb(verb) == "clear" {
             self.clear();
             return Ok("overlay");
+        }
+        if self.shared.paused() {
+            return Err(PAUSED.into());
         }
         self.draw(line, mapping, element)
     }
@@ -678,6 +733,11 @@ impl CoreOverlay for DrawGate {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    struct NoSink;
+    impl UiSink for NoSink {
+        fn post(&self, _e: HostEvent) {}
+    }
 
     struct FakeClock(u64);
     impl Clock for FakeClock {
@@ -772,8 +832,17 @@ mod tests {
             g.line("box", "box 1 2 3 4", &mapping(), None, Mode::Guide),
             Err(PAUSED.to_string())
         );
-        let e = g.line("point", "point 1 2", &mapping(), None, Mode::Guide).unwrap_err();
-        assert!(e.starts_with("draw_paused"));
+        let e = g
+            .line("circle", "circle 10 10 5", &mapping(), None, Mode::Guide)
+            .unwrap_err();
+        assert!(e.starts_with("draw_paused"), "legacy ink too");
+        assert_eq!(
+            g.line("point", "point 1 2 \"Here\"", &mapping(), None, Mode::Guide),
+            Ok("overlay"),
+            "the companion still points"
+        );
+        assert!(shared.store().is_empty(), "but draws no label");
+        assert_eq!(g.line("clear", "clear", &mapping(), None, Mode::Guide), Ok("overlay"));
         shared.set_paused(false);
         assert!(g.line("box", "box 1 2 3 4", &mapping(), None, Mode::Guide).is_ok());
     }
@@ -820,8 +889,16 @@ mod tests {
         assert_eq!((at.x, at.y), (101.0, 51.0));
         assert_eq!(label.as_deref(), Some("Here"));
         assert_eq!(hold_ms, POINT_HOLD_MS);
-        assert!(shared.store().is_empty(), "a point stores nothing");
-        // On an element: its centre.
+        let HostEvent::Draw(DrawOp::Add { verb, args, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (verb.as_str(), &args["anchor"]),
+            ("label", &json!([101.0, 85.0])),
+            "label under the companion"
+        );
+        assert_eq!(shared.store().len(), 1);
+        // On an element: its centre, and the element outlined.
         g.line(
             "point",
             "point #3",
@@ -834,7 +911,14 @@ mod tests {
             panic!()
         };
         assert_eq!((at.x, at.y), (110.0, 60.0));
+        let HostEvent::Draw(DrawOp::Add { verb, rect, .. }) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!((verb.as_str(), rect), ("box", [96.0, 46.0, 28.0, 28.0]));
         assert!(g.line("point", "point 5000 1", &mapping(), None, Mode::Guide).is_err());
+        // Keys are unique across gates of one store (a reconnect).
+        let other = DrawGate::new(shared.clone(), Box::new(NoSink), Box::new(FakeClock(0)));
+        assert_ne!(other.shared().next_key(), shared.next_key());
     }
 
     #[test]

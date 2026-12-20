@@ -79,6 +79,41 @@ pub fn dist_to_ellipse_edge(p: (f64, f64), r: [f64; 4]) -> f64 {
     ((k * k - 1.0) / (2.0 * g)).abs().min((k - 1.0).abs() * rx.max(ry))
 }
 
+/// `r` moved (not resized) to lie inside `bounds`; a rect bigger than the
+/// bounds keeps its top-left inside.
+pub fn clamp_into(r: [f64; 4], bounds: [f64; 4]) -> [f64; 4] {
+    let x = r[0].min(bounds[0] + bounds[2] - r[2]).max(bounds[0]);
+    let y = r[1].min(bounds[1] + bounds[3] - r[3]).max(bounds[1]);
+    [x, y, r[2], r[3]]
+}
+
+/// Where a box of `size` goes beside `anchor`: at `anchor + offset`
+/// (right of and below it), flipped to the other side on an axis where it
+/// would leave `bounds`, then clamped inside.
+pub fn place_beside(anchor: (f64, f64), offset: (f64, f64), size: (f64, f64), bounds: [f64; 4]) -> (f64, f64) {
+    let right = bounds[0] + bounds[2];
+    let bottom = bounds[1] + bounds[3];
+    let mut x = anchor.0 + offset.0;
+    if x + size.0 > right {
+        x = anchor.0 - offset.0 - size.0;
+    }
+    let mut y = anchor.1 + offset.1;
+    if y + size.1 > bottom {
+        y = anchor.1 - offset.1 - size.1;
+    }
+    let r = clamp_into([x, y, size.0, size.1], bounds);
+    (r[0], r[1])
+}
+
+/// The smallest rect holding all of `rects`.
+pub fn union(rects: &[[f64; 4]]) -> Option<[f64; 4]> {
+    let pts: Vec<(f64, f64)> = rects
+        .iter()
+        .flat_map(|r| [(r[0], r[1]), (r[0] + r[2], r[1] + r[3])])
+        .collect();
+    bounding(&pts)
+}
+
 /// The topmost index in `rects` (last drawn first) containing `p`.
 pub fn topmost(rects: &[[f64; 4]], p: (f64, f64)) -> Option<usize> {
     rects.iter().rposition(|r| contains(*r, p))
@@ -102,6 +137,42 @@ mod tests {
         assert_eq!(dist_to_rect_edge((60.0, 35.0), r), 25.0, "middle of the box");
         assert_eq!(dist_to_rect_edge((60.0, 12.0), r), 2.0);
         assert_eq!(topmost(&[r, r], (20.0, 20.0)), Some(1));
+    }
+
+    #[test]
+    fn boxes_stay_on_screen() {
+        let screen = [0.0, 0.0, 1920.0, 1080.0];
+        assert_eq!(
+            place_beside((100.0, 100.0), (30.0, 20.0), (300.0, 40.0), screen),
+            (130.0, 120.0)
+        );
+        assert_eq!(
+            place_beside((1800.0, 100.0), (30.0, 20.0), (300.0, 40.0), screen),
+            (1470.0, 120.0),
+            "flipped left at the right edge"
+        );
+        assert_eq!(
+            place_beside((100.0, 1060.0), (30.0, 20.0), (300.0, 40.0), screen),
+            (130.0, 1000.0),
+            "flipped up at the bottom"
+        );
+        assert_eq!(
+            place_beside((10.0, 10.0), (30.0, 20.0), (5000.0, 40.0), screen),
+            (0.0, 30.0),
+            "too wide: kept at the left edge"
+        );
+        let second = [1920.0, -200.0, 1280.0, 1024.0];
+        let (x, y) = place_beside((3190.0, -190.0), (30.0, 20.0), (200.0, 30.0), second);
+        assert!(x >= 1920.0 && x + 200.0 <= 3200.0 && y >= -200.0, "{x} {y}");
+        assert_eq!(
+            clamp_into([1900.0, 1070.0, 100.0, 50.0], screen),
+            [1820.0, 1030.0, 100.0, 50.0]
+        );
+        assert_eq!(
+            union(&[[0.0, 0.0, 1.0, 1.0], [5.0, 5.0, 1.0, 2.0]]),
+            Some([0.0, 0.0, 6.0, 7.0])
+        );
+        assert_eq!(union(&[]), None);
     }
 
     #[test]

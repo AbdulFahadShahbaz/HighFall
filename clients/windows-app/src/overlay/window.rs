@@ -32,8 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE,
     SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
     ShowWindow, SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
+    WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -62,8 +63,16 @@ pub trait Ticker {
 type TickerEntry = (Weak<RefCell<dyn Ticker>>, u32);
 
 thread_local! {
+    static DISPLAY_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLICKS: RefCell<Vec<Click>> = const { RefCell::new(Vec::new()) };
     static TICKERS: RefCell<HashMap<isize, TickerEntry>> = RefCell::new(HashMap::new());
+}
+
+/// Displays were added, removed or changed resolution or scale since the
+/// last call (WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE on a
+/// window of this thread).
+pub fn take_display_changed() -> bool {
+    DISPLAY_CHANGED.with(|d| d.replace(false))
 }
 
 /// Clicks since the last call (this thread's overlay windows).
@@ -108,6 +117,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CLICKS.with(|c| c.borrow_mut().push(click));
             run_ticker(hwnd);
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            DISPLAY_CHANGED.with(|d| d.set(true));
+            // SAFETY: the default handling of these broadcasts.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_TIMER if wp.0 == TIMER_ID => {
             run_ticker(hwnd);

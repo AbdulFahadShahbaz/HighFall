@@ -43,6 +43,19 @@ impl PillLayout {
         p.0 >= r[0] && p.1 >= r[1] && p.0 < r[0] + r[2] && p.1 < r[1] + r[3]
     }
 
+    /// The same layout moved by (dx, dy).
+    pub fn moved(&self, dx: f64, dy: f64) -> PillLayout {
+        let mv = |r: [f64; 4]| [r[0] + dx, r[1] + dy, r[2], r[3]];
+        let mut g = self.clone();
+        g.pill = mv(self.pill);
+        g.text_at = (self.text_at.0 + dx, self.text_at.1 + dy);
+        g.ring = (self.ring.0 + dx, self.ring.1 + dy, self.ring.2);
+        for b in &mut g.buttons {
+            b.1 = mv(b.1);
+        }
+        g
+    }
+
     /// The button rects, for `own_windows::set_taking_clicks`.
     pub fn button_rects(&self) -> Vec<[f64; 4]> {
         self.buttons.iter().map(|(_, r, _)| *r).collect()
@@ -180,5 +193,8 @@ mod tests {
         );
         assert_eq!(big.pill[3], 60.0);
         assert_eq!(p.button_rects().len(), 2);
+        let m = p.moved(100.0, 50.0);
+        assert_eq!(m.pill[0], p.pill[0] + 100.0);
+        assert_eq!(m.hit((now[0] + 101.0, now[1] + 51.0)), Some(PillButton::Now));
     }
 }
