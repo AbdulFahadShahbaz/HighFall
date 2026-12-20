@@ -33,6 +33,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
+from ..providers.base import ProviderError
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
@@ -551,14 +552,24 @@ class Session:
         """Get the configured planner ready while the user is still speaking:
         for Codex, start its app-server now (shared, so a request that comes
         first waits for this start instead of a second one). Only that local
-        process starts; nothing about the screen is sent. Any failure is left
-        for the first request to report, as before."""
+        process starts; nothing about the screen is sent. A planner that
+        cannot start (no trusted Codex CLI, not signed in, a Codex that
+        cannot be locked down) is said at once as an `error` (code
+        "provider"), so the user knows before speaking; the first request
+        reports it again."""
         try:
             await get_provider(self.cfg.provider, self.cfg).warm()
         except asyncio.CancelledError:
             raise
+        except ProviderError as exc:
+            reason = " ".join(redact(str(exc)).split())
+            log(f"provider warm-up failed: {reason}")
+            self.last_error = reason
+            label = "The ChatGPT plan" if split_spec(self.cfg.provider)[0] in WARM_VENDORS else self.cfg.provider
+            with suppress(Exception):  # the session may already be closing
+                await self.emit("error", code="provider", message=with_hint(f"{label} is not ready: {reason}", ""))
         except Exception as exc:
-            log(f"provider warm-up skipped: {type(exc).__name__}")
+            log(f"provider warm-up skipped: {type(exc).__name__}: {' '.join(redact(str(exc)).split())[:200]}")
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
