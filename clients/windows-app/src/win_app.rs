@@ -774,10 +774,10 @@ impl App {
             // pill (no), never Return (Mac BuddyViews).
             if confirm
                 && let KeyEdge::Down { vk, injected, .. } = e
-                && let Some(approve) = app::confirm_key(vk)
+                && app::confirm_key(vk) == Some(false)
                 && let Some(o) = self.overlay.as_mut()
             {
-                o.answer_key(approve, injected);
+                o.decline_key(injected);
             }
             for a in self.router.on_edge(e, task) {
                 self.run(app::on_shell(a));
@@ -1780,21 +1780,11 @@ fn live_on(hwnd: Option<HWND>) {
     };
     let provider = consent_bridge::live_provider(&s.live_provider);
     let kept_local = voice::speech_models::voice_kept_local(&s) || info.as_ref().is_some_and(|i| i.voice_local);
-    let start = move |a: &mut App| {
-        if let Err(e) = a.voice.start_live(&provider, s.voice_on, kept_local) {
-            a.notice(&e);
-        }
-        a.refresh();
-    };
-    if kept_local {
-        with_app(start); // refused, with the reason, before any consent
-        return;
-    }
     let session = info
         .as_ref()
         .map(|i| recipients_for(i, url.as_deref()).0)
         .unwrap_or_default();
-    let who = consent_bridge::live_recipients(&session, &consent_bridge::live_provider(&s.live_provider));
+    let who = consent_bridge::live_recipients(&session, &provider);
     let view = pages::disclosure::view(
         &who,
         consent_bridge::LIVE_SHARING,
@@ -1803,23 +1793,66 @@ fn live_on(hwnd: Option<HWND>) {
         false,
         s.disclosure_recipients.as_deref(),
     );
-    let see = s.see_freefall;
     let may = pages::disclosure::may_accept(&s.capture_mode, &s.private_app);
-    let ask = Box::new(move || pages::ask_disclosure(hwnd, &view, see) == DisclosureAnswer::Understand && may);
-    match consent_bridge::check_recipients(Some(path), &who, ask) {
-        Ok(()) => {
-            with_app(|a| {
-                let n = pages::disclosure::accept_into(&a.settings(), &who);
-                let _ = a.store.update(n);
-                start(a);
-            });
-        }
-        Err(e) => {
-            with_app(|a| {
-                a.notice(&format!("Live stays off: {}", crate::host::plain_reason(&e)));
-                a.refresh();
-            });
-        }
+    let mut steps = WinLiveOn {
+        hwnd,
+        see: s.see_freefall,
+        speak: s.voice_on,
+        kept_local,
+        provider,
+        who,
+        view: Some(view),
+        may,
+        path,
+    };
+    app::turn_live_on(kept_local, &mut steps);
+}
+
+/// [`app::turn_live_on`]'s steps in the app: the modal disclosure runs
+/// outside the app borrow; every other step borrows the app.
+struct WinLiveOn {
+    hwnd: Option<HWND>,
+    see: bool,
+    speak: bool,
+    kept_local: bool,
+    provider: String,
+    who: Vec<String>,
+    view: Option<pages::disclosure::DisclosureView>,
+    may: bool,
+    path: std::path::PathBuf,
+}
+
+impl app::LiveOnSteps for WinLiveOn {
+    fn consent(&mut self) -> Result<(), String> {
+        let (hwnd, see, may) = (self.hwnd, self.see, self.may);
+        let view = self.view.take().ok_or("asked twice")?;
+        let ask = Box::new(move || pages::ask_disclosure(hwnd, &view, see) == DisclosureAnswer::Understand && may);
+        crate::host::consent_bridge::check_recipients(Some(self.path.clone()), &self.who, ask)
+    }
+
+    fn accept(&mut self) {
+        let who = self.who.clone();
+        with_app(|a| {
+            let n = pages::disclosure::accept_into(&a.settings(), &who);
+            let _ = a.store.update(n);
+        });
+    }
+
+    fn start(&mut self) {
+        let (provider, speak, kept_local) = (self.provider.clone(), self.speak, self.kept_local);
+        with_app(|a| {
+            if let Err(e) = a.voice.start_live(&provider, speak, kept_local) {
+                a.notice(&e);
+            }
+            a.refresh();
+        });
+    }
+
+    fn refuse(&mut self, why: &str) {
+        with_app(|a| {
+            a.notice(why);
+            a.refresh();
+        });
     }
 }
 

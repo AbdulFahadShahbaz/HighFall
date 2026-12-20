@@ -215,12 +215,10 @@ pub fn draw_event(kind: &str, ids: Vec<String>, by_user: bool) -> Option<DrawEve
 }
 
 /// Whether an answer from `source` may count as a yes: only the user's own
-/// click, key or accessibility action, never a timeout or a stop.
+/// click or accessibility action, never a key (the global hook hears keys
+/// typed in every app), a timeout or a stop.
 pub fn counts_as_yes(source: ConfirmSource) -> bool {
-    matches!(
-        source,
-        ConfirmSource::Click | ConfirmSource::Key | ConfirmSource::Accessibility
-    )
+    matches!(source, ConfirmSource::Click | ConfirmSource::Accessibility)
 }
 
 /// The countdown the UI shows: the brain's, capped by the setting (1-10 s).
@@ -1374,6 +1372,19 @@ mod tests {
             source: ConfirmSource::Timeout,
         });
         assert_eq!(b.expect(ev::CONFIRM_REPLY)["approved"], false);
+        // Nor does one from a key: the global hook hears every app's keys.
+        b.say(
+            ev::CONFIRM_REQUEST,
+            json!({"confirm_id": "k2b", "summary": "Again?", "countdown_s": 30}),
+        );
+        r.ticks(2);
+        r.clock.advance(1200);
+        r.w.handle(HostCommand::ConfirmReply {
+            confirm_id: "k2b".into(),
+            approved: true,
+            source: ConfirmSource::Key,
+        });
+        assert_eq!(b.expect(ev::CONFIRM_REPLY)["approved"], false);
         // Nobody answers: the UI's 3 s run out first and it is a no.
         b.say(
             ev::CONFIRM_REQUEST,
@@ -1838,7 +1849,10 @@ mod tests {
         assert_eq!(shown_countdown(2.2, 10), 3);
         assert_eq!(shown_countdown(5.0, 0), 1, "the setting is 1 to 10 s");
         assert_eq!(shown_countdown(f64::NAN, 5), 0);
-        assert!(counts_as_yes(ConfirmSource::Key) && !counts_as_yes(ConfirmSource::Stop));
+        assert!(counts_as_yes(ConfirmSource::Click) && counts_as_yes(ConfirmSource::Accessibility));
+        for no in [ConfirmSource::Key, ConfirmSource::Timeout, ConfirmSource::Stop] {
+            assert!(!counts_as_yes(no), "{no:?} never approves");
+        }
         let ink: InkDraw = serde_json::from_value(
             json!({"shape": "arrow", "params": {"x": 0, "y": 0, "w": 50, "h": 25, "text": " Here "}, "ttl_ms": 900, "color": "#fff"}),
         )

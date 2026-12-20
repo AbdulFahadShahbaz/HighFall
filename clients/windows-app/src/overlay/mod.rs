@@ -314,9 +314,11 @@ impl OverlayCore {
         }
     }
 
-    /// Return / Esc while the pill is up (P3's keyboard handling).
-    pub fn answer_key(&mut self, approve: bool, injected: bool) {
-        self.answer(approve, injected, ConfirmSource::Key);
+    /// Esc while the pill is up (P3's keyboard handling): a no. A key never
+    /// approves (the global hook hears keys typed in every app; the Mac's
+    /// pill has no Return shortcut), so there is no way to say yes here.
+    pub fn decline_key(&mut self, injected: bool) {
+        self.answer(false, injected, ConfirmSource::Key);
     }
 
     /// Accessibility "press" on Now / Cancel.
@@ -785,9 +787,9 @@ mod win {
             self.with(|i| i.core.set_drawing_paused(paused));
         }
 
-        /// Return / Esc while the confirmation pill is up.
-        pub fn answer_key(&mut self, approve: bool, injected: bool) {
-            self.with(|i| i.core.answer_key(approve, injected));
+        /// Esc while the confirmation pill is up: a no (never a yes).
+        pub fn decline_key(&mut self, injected: bool) {
+            self.with(|i| i.core.decline_key(injected));
         }
 
         /// A user click at a global point (from P3's mouse hook): dismisses
@@ -1231,6 +1233,34 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn a_key_only_declines_and_the_pill_shows_without_the_buddy() {
+        let (mut c, t) = core();
+        c.set_prefs(OverlayPrefs {
+            show_buddy: false,
+            ..OverlayPrefs::default()
+        });
+        c.on_event(&prompt());
+        // The companion is hidden, but the pending confirmation still has
+        // its pill (with Now and Cancel), as the Mac always shows it.
+        let f = c.tick((0.0, 0.0), &no_windows);
+        assert!(matches!(f.pill, PillView::Confirm { .. }), "{:?}", f.pill);
+        t.store(5_000, Ordering::SeqCst);
+        c.decline_key(false);
+        let cmds = c.take_commands();
+        assert!(
+            matches!(
+                &cmds[..],
+                [HostCommand::ConfirmReply {
+                    approved: false,
+                    source: ConfirmSource::Key,
+                    ..
+                }]
+            ),
+            "{cmds:?}"
+        );
     }
 
     #[test]

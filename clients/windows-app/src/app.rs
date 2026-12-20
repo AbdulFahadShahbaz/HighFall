@@ -284,6 +284,39 @@ pub fn set_mode(s: &AppSettings, m: Mode) -> Vec<Do> {
     }
 }
 
+/// What turning Live on does, in the order [`turn_live_on`] runs it (the
+/// app's dialog, consent store and voice; fakes in the tests).
+pub trait LiveOnSteps {
+    /// The disclosure for the recipients with Live's company: Ok only when
+    /// all of them were accepted (asked now if one is new).
+    fn consent(&mut self) -> Result<(), String>;
+    /// Remember the accepted recipients in the settings.
+    fn accept(&mut self);
+    /// Voice's `start_live`: the microphone and live.start. With the voice
+    /// kept on this computer it refuses with the reason and opens nothing.
+    fn start(&mut self);
+    /// Live stays off: say why.
+    fn refuse(&mut self, why: &str);
+}
+
+/// Live on (Mac `startLive`): when the voice stays on this computer, voice
+/// refuses before any consent is asked; otherwise nothing starts (no
+/// microphone, no live.start) until every recipient, Live's company too,
+/// was accepted, and a no starts nothing.
+pub fn turn_live_on(kept_local: bool, steps: &mut dyn LiveOnSteps) {
+    if kept_local {
+        steps.start();
+        return;
+    }
+    match steps.consent() {
+        Ok(()) => {
+            steps.accept();
+            steps.start();
+        }
+        Err(e) => steps.refuse(&format!("Live stays off: {}", crate::host::plain_reason(&e))),
+    }
+}
+
 /// A key edge from the low-level hook while the confirmation pill is up:
 /// Some(false) for Esc (a no). Never a yes: the hook hears keys typed in
 /// every app, so a Return meant for a chat or an editor must not approve
@@ -662,6 +695,49 @@ mod tests {
         assert_eq!(on_shell(ShellAction::Hush), vec![Do::Hush]);
         assert_eq!(on_shell(ShellAction::TalkEnd), vec![Do::Talk(false)]);
         assert_eq!(on_shell(ShellAction::ToggleBox), vec![Do::ToggleBox]);
+    }
+
+    #[derive(Default)]
+    struct LiveSteps {
+        yes: bool,
+        log: Vec<String>,
+    }
+    impl LiveOnSteps for LiveSteps {
+        fn consent(&mut self) -> Result<(), String> {
+            self.log.push("consent".into());
+            if self.yes { Ok(()) } else { Err("not accepted".into()) }
+        }
+        fn accept(&mut self) {
+            self.log.push("accept".into());
+        }
+        fn start(&mut self) {
+            self.log.push("start".into());
+        }
+        fn refuse(&mut self, why: &str) {
+            self.log.push(format!("refuse {why}"));
+        }
+    }
+
+    #[test]
+    fn live_starts_only_after_consent_and_never_after_a_no() {
+        let mut yes = LiveSteps {
+            yes: true,
+            ..Default::default()
+        };
+        turn_live_on(false, &mut yes);
+        assert_eq!(yes.log, vec!["consent", "accept", "start"], "consent first");
+        let mut no = LiveSteps::default();
+        turn_live_on(false, &mut no);
+        assert_eq!(no.log.len(), 2, "{:?}", no.log);
+        assert_eq!(no.log[0], "consent");
+        assert!(no.log[1].starts_with("refuse Live stays off"), "{:?}", no.log);
+        // Kept on this computer: voice refuses; nobody is asked.
+        let mut local = LiveSteps {
+            yes: true,
+            ..Default::default()
+        };
+        turn_live_on(true, &mut local);
+        assert_eq!(local.log, vec!["start"]);
     }
 
     #[test]
