@@ -277,7 +277,9 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
         SetTimer(Some(hwnd), TIMER_SLOW, SLOW_MS, None);
     }
     start(&args);
-    with_app(|a| a.refine_model());
+    if args.shot.is_none() {
+        with_app(|a| a.refine_model());
+    }
     if let Some(name) = &args.shot {
         shot(name);
     }
@@ -2025,6 +2027,16 @@ impl PagesHost for AppPages {
                 let _ = pages::permissions::open_mic_settings();
                 Ok(None)
             }
+            Action::CheckAgentApps => with_app(|x| {
+                spawn_job(
+                    &x.jobs,
+                    x.hwnd,
+                    || store::agent_cli::agent_cards(&store::agent_cli::account_status),
+                    |cards| pages::background_done(Some(&cards)),
+                );
+                Ok(Some("Checking the apps you are signed in to\u{2026}".into()))
+            })
+            .unwrap_or_else(|| Err("Freefall is busy; try again.".into())),
             Action::ChatGptSignIn => {
                 with_app(|x| x.chatgpt_sign_in()).unwrap_or_else(|| Err("Freefall is busy; try again.".into()))
             }

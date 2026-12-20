@@ -35,6 +35,8 @@ const ID_ACCOUNT: u16 = 0x0301;
 const ID_KEY: u16 = 0x0302;
 const ID_SAVE_KEY: u16 = 0x0303;
 const ID_FIRST_LOOK: u16 = 0x0304;
+const ID_CHATGPT: u16 = 0x0305;
+const ID_AGENT_APPS: u16 = 0x0306;
 const ID_SCOPE: u16 = 0x0310;
 const ID_PICK: u16 = 0x0311;
 const ID_APP: u16 = 0x0312;
@@ -202,7 +204,15 @@ impl Onboarding {
             false,
         );
         self.put(n);
-        y += 50;
+        y += 40;
+        // Mac OnboardingAgentStep: a plan the user is signed in to.
+        let l = f.label(hwnd, "Or a plan you have", 32, y + 5, 160, 20, 0, false);
+        self.put(l);
+        let g = f.button(hwnd, "Use my ChatGPT plan", 200, y, 170, 28, ID_CHATGPT, false);
+        self.put(g);
+        let c = f.button(hwnd, "Check signed-in apps", 378, y, 170, 28, ID_AGENT_APPS, false);
+        self.put(c);
+        y += 42;
         let t = f.label(hwnd, "See it work first", 32, y, 650, 20, 0, true);
         self.put(t);
         y += 24;
@@ -435,6 +445,18 @@ impl Onboarding {
                     (Some(a), k) => self.host.save_key(&a, k).unwrap_or_else(|e| e),
                 };
                 w::set_text(w::item(hwnd, ID_KEY), "");
+                self.status(hwnd, &line);
+            }
+            ID_CHATGPT | ID_AGENT_APPS => {
+                let a = if id == ID_CHATGPT {
+                    sp::Action::ChatGptSignIn
+                } else {
+                    sp::Action::CheckAgentApps
+                };
+                let line = match self.host.action(a) {
+                    Ok(line) => line.unwrap_or_default(),
+                    Err(e) => e,
+                };
                 self.status(hwnd, &line);
             }
             ID_FIRST_LOOK => {

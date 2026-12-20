@@ -100,6 +100,9 @@ pub enum Action {
     /// then the ChatGPT plan provider. While it runs, a click opens the
     /// sign-in page Codex printed.
     ChatGptSignIn,
+    /// "Signed in on this PC": the codex, claude and agy CLIs' own status
+    /// checks, with what each one can do for Freefall.
+    CheckAgentApps,
 }
 
 /// How a control looks and what it holds.

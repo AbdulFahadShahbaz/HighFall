@@ -145,6 +145,7 @@ fn free_port() -> Result<u16, String> {
 /// `logs/first-look`), a session that captures nothing, then the brain is
 /// stopped. Off the UI thread: it starts a process and waits for it.
 pub fn run_with_own_brain(exe: PathBuf, logs: PathBuf, stop: &dyn Fn() -> bool) -> Result<Done, String> {
+    let clicked = Instant::now();
     let logs = logs.join("first-look");
     std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     let url = format!("ws://127.0.0.1:{}/v1/session", free_port()?);
@@ -164,7 +165,11 @@ pub fn run_with_own_brain(exe: PathBuf, logs: PathBuf, stop: &dyn Fn() -> bool) 
         run(&mut c, FIRST_LOOK_TEXT, WAIT, stop)
     })();
     brain.stop();
-    r
+    // From the click, as the Mac shows it: the brain's start included.
+    r.map(|d| Done {
+        ms: clicked.elapsed().as_millis() as u64,
+        ..d
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +230,19 @@ mod tests {
         assert_eq!(create.1["mode"], "dry-run");
         assert!(sent.iter().any(|(_, d)| d.to_string().contains(FIRST_LOOK_TEXT)));
         assert!(summary(&d).contains("\u{201C}scroll 0 -5\u{201D}"));
+    }
+
+    /// The real brain with the Demo model (a local process on a loopback
+    /// port; the session still uses fakes and Dry run). Needs the brain's
+    /// python: `cargo test -- --ignored first_look_runs_against`.
+    #[test]
+    #[ignore]
+    fn the_first_look_runs_against_the_real_demo_brain() {
+        let logs = crate::host::logs::tests::scratch("first-look-real");
+        let exe = std::env::current_exe().unwrap();
+        let d = run_with_own_brain(exe, logs, &|| false).unwrap();
+        assert!(!d.planned.is_empty(), "{d:?}");
+        eprintln!("{}", summary(&d));
     }
 
     #[test]

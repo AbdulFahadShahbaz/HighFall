@@ -507,6 +507,34 @@ pub fn account_status(which: AgentCli) -> AgentAccount {
     run_status(which, status_command(&cli, which, &process_env()), STATUS_TIMEOUT)
 }
 
+/// One "Signed in on this PC" card as a line: the account, its state and
+/// what Freefall can do with it (Mac AgentAccounts).
+pub fn card_text(which: AgentCli, a: AgentAccount) -> String {
+    let state = match a {
+        AgentAccount::Missing => return format!("{}: not on this PC.", which.account_name()),
+        AgentAccount::SignedIn => "signed in",
+        AgentAccount::ApiKeyOnly => "signed in with an API key",
+        AgentAccount::SignedOut => "not signed in",
+        AgentAccount::TimedOut => "did not answer in time",
+        AgentAccount::Unknown | AgentAccount::Checking => "could not tell",
+    };
+    let next = match (which.route(), a) {
+        (AgentRoute::Provider(_), AgentAccount::SignedIn) => "Click Use my ChatGPT plan.".to_string(),
+        (AgentRoute::Provider(_), _) => "Use my ChatGPT plan signs in with codex login.".to_string(),
+        (AgentRoute::Manual(_), _) => which.card_line().to_string(),
+    };
+    format!("{} ({}): {state}. {next}", which.account_name(), which.binary())
+}
+
+/// Every card, after the status checks (off the UI thread).
+pub fn agent_cards(status: &dyn Fn(AgentCli) -> AgentAccount) -> String {
+    AgentCli::ALL
+        .iter()
+        .map(|c| card_text(*c, status(*c)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The Codex sign-in as "Use my ChatGPT plan" sees it.
 pub fn sign_in_of(a: AgentAccount) -> SignIn {
     match a {
@@ -654,6 +682,19 @@ mod tests {
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
+    }
+
+    #[test]
+    fn the_cards_say_what_each_plan_can_do() {
+        let cards = agent_cards(&|c| match c {
+            AgentCli::Codex => AgentAccount::SignedIn,
+            AgentCli::Claude => AgentAccount::SignedIn,
+            AgentCli::Antigravity => AgentAccount::Missing,
+        });
+        assert!(cards.contains("ChatGPT (codex): signed in. Click Use my ChatGPT plan."));
+        assert!(cards.contains("Claude (claude): signed in. Anthropic lets only its own apps"));
+        assert!(cards.contains("Antigravity: not on this PC."));
+        assert_eq!(sign_in_of(AgentAccount::TimedOut), SignIn::Unknown);
     }
 
     #[test]
