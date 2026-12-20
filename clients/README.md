@@ -1,6 +1,7 @@
 # Freefall clients for Windows and Linux
 
-Rust workspace: `core` (shared, OS-neutral), `windows`, `linux`. The macOS
+Rust workspace: `core` (shared, OS-neutral), `windows`, `windows-app` (the
+Windows tray app), `linux`. The macOS
 client is the Swift package in `app/` (moving to `clients/macos/`). Layout,
 technology choice and first tasks: `MONOREPO.md`.
 
@@ -17,6 +18,20 @@ make build-clients      # release binaries
 
 The Windows client's real backends, its fixture app, end-to-end test and MSI
 packaging: `windows/README.md`.
+
+## Windows app
+
+`windows-app` (`freefall-app.exe`) is the tray app for Windows: the Mac app's
+command box, onboarding, settings, history, overlay, push to talk and spoken
+replies. It starts the bundled brain itself, and the MSI's Start menu entry
+"Freefall" opens it. It shares the client core and the Windows backends with
+`freefall-windows`, the headless client that `freefall.cmd` runs. Build,
+run, test and limitations: `windows-app/README.md`.
+
+```
+cargo build --manifest-path clients/Cargo.toml -p freefall-app --release --locked
+clients/target/release/freefall-app.exe --self-test out/self-test   # isolated, fakes only
+```
 
 Every test runs on any OS: the OS seams (`core/src/backend.rs`: capture,
 accessibility, input, process identity) have fakes (`core/src/fakes.rs`) that
