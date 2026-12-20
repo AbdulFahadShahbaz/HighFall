@@ -674,6 +674,7 @@ impl App {
                 for n in notices {
                     self.notice(&n);
                 }
+                self.cancel_practice(app::PracticeEnd::BrainFailed);
                 self.push_feedback();
                 self.refresh();
             }
@@ -724,6 +725,26 @@ impl App {
         });
         self.model.feedback.submitted(&ConnStatus::Ready, None, now());
         self.push_feedback();
+    }
+
+    /// The practice ends early (a stop, the brain failing, the request line
+    /// giving up): its held request is dropped so it never goes out when a
+    /// session opens later, and the session leaves the forced dry run. The
+    /// worker may hold the practice's session spec already, so it gets the
+    /// saved mode's spec (onboarded, with a brain address), or closes
+    /// (before onboarding ends nothing may run). Never starts the brain, so
+    /// a failed start cannot loop through here.
+    fn cancel_practice(&mut self, why: app::PracticeEnd) {
+        if !app::practice_cancels(self.forced_mode, self.practice_text.is_some(), why) {
+            return;
+        }
+        self.diag(&format!("practice cancelled: {why:?}"));
+        self.end_forced_mode(false);
+        if !self.settings().onboarded {
+            self.handle.send(HostCommand::Disconnect);
+        } else if self.conn.is_some() {
+            self.connect();
+        }
     }
 
     /// The practice's forced mode ends: the session goes back to the saved
@@ -874,7 +895,10 @@ impl App {
         let now_ms = now();
         let s = self.settings();
         let mut practice_over = false;
+        let mut stopped_by_user = false;
         match &e {
+            // Esc twice seen by the session, or the answer to a Stop.
+            HostEvent::Stopped { by_user: true } => stopped_by_user = true,
             HostEvent::Created(info) => {
                 self.diag(&format!(
                     "session open ({})",
@@ -987,6 +1011,8 @@ impl App {
         self.push_feedback();
         if practice_over {
             self.end_forced_mode(true);
+        } else if stopped_by_user {
+            self.cancel_practice(app::PracticeEnd::UserStop);
         }
     }
 
@@ -1318,7 +1344,11 @@ impl App {
                     let dos = app::card_click(&self.model, primary, &s);
                     self.run(dos);
                 }
-                Do::UserStopped => self.model.user_stopped(now()),
+                Do::UserStopped => {
+                    self.model.user_stopped(now());
+                    // A stop also cancels the practice's held request.
+                    self.cancel_practice(app::PracticeEnd::UserStop);
+                }
                 Do::AcceptOffer => {
                     let s = self.settings();
                     match self.model.offer.clone().and_then(|o| o.provider) {
@@ -3010,6 +3040,11 @@ unsafe fn wndproc_body(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let changed = a.model.feedback.tick(now());
                 if changed {
                     a.push_feedback();
+                }
+                // The line said the practice's request failed: it must not
+                // run later on its own when a session opens.
+                if a.model.feedback.stage() == Some(crate::shell::feedback::Stage::Failed) {
+                    a.cancel_practice(app::PracticeEnd::RequestFailed);
                 }
                 if changed || a.model.feedback.active() || a.model.is_active() || a.model.confirm.is_some() {
                     a.refresh();

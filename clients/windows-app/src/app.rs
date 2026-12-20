@@ -78,6 +78,31 @@ pub fn forced_mode_ends(forced: Option<Mode>, task_state: &str) -> bool {
     forced.is_some() && matches!(task_state, "done" | "stopped")
 }
 
+/// What may cancel the onboarding practice before its task ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PracticeEnd {
+    /// Stop (the box's button, the stop shortcut, talk while busy) or Esc
+    /// twice seen by the session.
+    UserStop,
+    /// The brain did not start.
+    BrainFailed,
+    /// The request line gave up on it (no brain within the wait).
+    RequestFailed,
+}
+
+/// Does `e` cancel the practice? `pending`: its request still waits for
+/// the session to open. A stop always ends the practice's forced dry run
+/// (a stop is never undone: the held request must not go out when a
+/// session opens later). A failure cancels a request that is still
+/// waiting, so a request the user was told had failed never runs later
+/// on its own.
+pub fn practice_cancels(forced: Option<Mode>, pending: bool, e: PracticeEnd) -> bool {
+    match e {
+        PracticeEnd::UserStop => forced.is_some() || pending,
+        PracticeEnd::BrainFailed | PracticeEnd::RequestFailed => pending,
+    }
+}
+
 /// The Skydive speed tier from the Careful-Fast slider (`speed`, 0 to 1):
 /// the fast end asks the brain for its fastest safe setup.
 pub fn speed_tier(s: &AppSettings) -> &'static str {
@@ -738,6 +763,16 @@ mod tests {
         assert!(forced_mode_ends(forced, "done"));
         assert!(forced_mode_ends(forced, "stopped"));
         assert!(!forced_mode_ends(None, "done"));
+        // A stop before the practice's session opened cancels its held
+        // request, and a stop during it ends the forced dry run.
+        assert!(practice_cancels(forced, true, PracticeEnd::UserStop));
+        assert!(practice_cancels(forced, false, PracticeEnd::UserStop));
+        assert!(!practice_cancels(None, false, PracticeEnd::UserStop));
+        // A failure cancels only a request still waiting for its session.
+        for e in [PracticeEnd::BrainFailed, PracticeEnd::RequestFailed] {
+            assert!(practice_cancels(forced, true, e));
+            assert!(!practice_cancels(forced, false, e), "a sent request ends with its task");
+        }
         // A fresh install starts in the Mac's default mode.
         assert_eq!(AppSettings::default().mode, Mode::Background);
     }
