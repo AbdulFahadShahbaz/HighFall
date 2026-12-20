@@ -67,6 +67,8 @@ const WM_APP_VOICE: u32 = 0x8000 + 19;
 const WM_APP_OVERLAY: u32 = 0x8000 + 20;
 const WM_APP_LATER: u32 = 0x8000 + 21;
 const WM_APP_JOB: u32 = 0x8000 + 22;
+/// The registered TaskbarCreated message (0 until the window exists).
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const TIMER_TICK: usize = 1;
 const TIMER_SLOW: usize = 2;
 const TICK_MS: u32 = 100;
@@ -175,7 +177,9 @@ struct App {
     router: KeyRouter,
     later: VecDeque<Later>,
     elevation: system::elevation::ElevationWatch,
-    taskbar_created: u32,
+    /// Explorer restarted and the tray icon is not back yet (retried on
+    /// the slow timer, and when the menu hands the tray back).
+    tray_lost: bool,
     dark: bool,
     quitting: bool,
     /// Seconds since start (the slow timer), for retries.
@@ -262,6 +266,7 @@ pub fn run(ctx: crate::context::AppContext, raw: &[String]) -> i32 {
     }
     let _ = crate::shell::ui_kit::init_common_controls();
     let _ = crate::shell::notify::set_app_id();
+    TASKBAR_CREATED.store(tray::taskbar_created_message(), std::sync::atomic::Ordering::Relaxed);
     let hwnd = match create_window() {
         Ok(h) => h,
         Err(_) => return 1,
@@ -488,7 +493,7 @@ impl App {
             router: KeyRouter::new(s.companion.talk),
             later: VecDeque::new(),
             elevation: Default::default(),
-            taskbar_created: tray::taskbar_created_message(),
+            tray_lost: false,
             dark,
             quitting: false,
             slow_ticks: 0,
@@ -891,7 +896,7 @@ impl App {
     /// health for voice.out.
     fn on_slow_tick(&mut self) {
         self.slow_ticks = self.slow_ticks.wrapping_add(1);
-        if self.tray.is_none() && self.slow_ticks % 5 == 0 {
+        if (self.tray.is_none() || self.tray_lost) && self.slow_ticks % 5 == 0 {
             self.ensure_tray();
         }
         if self.slow_ticks % 60 == 30 {
@@ -990,15 +995,27 @@ impl App {
         wake(self.hwnd.0 as isize, WM_APP_LATER);
     }
 
-    /// Adds the tray icon when it is missing (a failed first add).
+    /// Adds the tray icon when it is missing (a failed first add) or
+    /// Explorer lost it (`tray_lost`); the open menu holds the tray.
     fn ensure_tray(&mut self) {
-        // The menu holds the tray while it is open.
-        if self.tray.is_none() && !self.quitting && !self.menu_open {
-            self.tray = Tray::create(self.hwnd, self.model.tray_state(), self.dark).ok();
-            if self.tray.is_some() {
-                self.refresh();
+        let fixed = match tray::repair(self.tray.is_some(), self.tray_lost, self.menu_open, self.quitting) {
+            tray::Repair::Nothing => return,
+            tray::Repair::Create => {
+                self.tray = Tray::create(self.hwnd, self.model.tray_state(), self.dark).ok();
+                self.tray.is_some()
             }
+            tray::Repair::Readd => self.tray.as_mut().is_some_and(|t| t.readd().is_ok()),
+        };
+        if fixed {
+            self.tray_lost = false;
+            self.refresh();
         }
+    }
+
+    /// TaskbarCreated: Explorer (re)started and every icon is gone.
+    fn on_taskbar_created(&mut self) {
+        self.tray_lost = true;
+        self.ensure_tray();
     }
 
     fn toggle_box(&mut self) {
@@ -1883,6 +1900,10 @@ fn run_later(l: Later) {
             with_app(|a| {
                 a.tray = Some(tray);
                 a.menu_open = false;
+                // Explorer restarted while the menu held the tray.
+                if a.tray_lost {
+                    a.ensure_tray();
+                }
             });
             match picked {
                 Some(tray::ID_SETTINGS) => run_later(Later::Do(Do::OpenSettings(Pane::General))),
@@ -2606,12 +2627,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 PostQuitMessage(0);
             }
         }
-        m if with_app(|a| a.taskbar_created == m).unwrap_or(false) => {
-            with_app(|a| match a.tray.as_mut() {
-                Some(t) => t.readd(),
-                // The first add failed (Explorer was not ready at sign-in).
-                None => a.ensure_tray(),
-            });
+        // Not borrowed from the app state: a broadcast that comes while it
+        // is busy is posted again, never dropped.
+        m if m != 0 && m == TASKBAR_CREATED.load(std::sync::atomic::Ordering::Relaxed) => {
+            if with_app(|a| a.on_taskbar_created()).is_none() {
+                busy(msg);
+            }
         }
         // SAFETY: the default handling for everything else.
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },

@@ -113,6 +113,28 @@ pub fn fill_utf16<const N: usize>(buf: &mut [u16; N], s: &str) {
     buf[n..].fill(0);
 }
 
+/// What to do about the tray icon now ([`repair`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repair {
+    Nothing,
+    /// No icon yet (the first add failed): create it.
+    Create,
+    /// Explorer restarted, or adding it again failed: add it again.
+    Readd,
+}
+
+/// The tray icon's repair: `has_tray` (the app holds one), `lost` (Explorer
+/// restarted and the icon is not back yet). The open menu holds the tray,
+/// so nothing is done until it hands it back; nothing while quitting.
+pub fn repair(has_tray: bool, lost: bool, menu_open: bool, quitting: bool) -> Repair {
+    match () {
+        _ if quitting || menu_open => Repair::Nothing,
+        _ if !has_tray => Repair::Create,
+        _ if lost => Repair::Readd,
+        _ => Repair::Nothing,
+    }
+}
+
 #[cfg(windows)]
 pub use win::{Tray, balloon, taskbar_created_message};
 
@@ -242,10 +264,17 @@ mod win {
             }
         }
 
-        /// Explorer restarted: add the icon again.
-        pub fn readd(&mut self) {
+        /// Explorer restarted: add the icon again. Err: not added (Explorer
+        /// is not ready yet); the caller tries again later. Any icon left
+        /// over is removed first, so a retry never fails on "exists".
+        pub fn readd(&mut self) -> Result<(), String> {
             self.reload_icon(); // the DPI may have changed too
-            let _ = self.add();
+            let d = self.data();
+            // SAFETY: removes our icon if the shell still has it.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+            }
+            self.add()
         }
 
         /// Where the icon is on screen; None in the overflow flyout when it
@@ -341,6 +370,23 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_icon_is_repaired_when_the_menu_gives_it_back() {
+        assert_eq!(repair(true, false, false, false), Repair::Nothing);
+        assert_eq!(
+            repair(false, false, false, false),
+            Repair::Create,
+            "the first add failed"
+        );
+        assert_eq!(repair(true, true, false, false), Repair::Readd, "Explorer restarted");
+        assert_eq!(
+            repair(false, true, true, false),
+            Repair::Nothing,
+            "the menu holds the tray"
+        );
+        assert_eq!(repair(true, true, false, true), Repair::Nothing, "quitting");
+    }
 
     fn lp(event: u32, id: u32) -> isize {
         ((id << 16) | event) as isize
