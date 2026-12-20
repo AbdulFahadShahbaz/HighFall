@@ -152,3 +152,13 @@ def test_session_created_echoes_the_speed():
                 await until(ws, "session.created", speed="fastest")
 
     asyncio.run(run())
+
+
+def test_the_gate_lets_a_style_line_through_like_a_drawing():
+    from freefall.safety.gate import SafetyGate
+
+    gate = SafetyGate(decider=None, platform="macos")
+    style, box = parse_line("style text=white"), parse_line("box 1 1 5 5")
+    assert not gate.needs_risk_check(style) and not gate.needs_risk_check(box)
+    verdict = asyncio.run(gate.assess(style))
+    assert verdict.action == asyncio.run(gate.assess(box)).action == "allow"

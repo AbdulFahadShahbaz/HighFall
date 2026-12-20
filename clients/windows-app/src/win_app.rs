@@ -474,7 +474,11 @@ impl App {
     /// Save settings and do what the change needs.
     fn save(&mut self, new: AppSettings, change: SettingsChange, effect: PageEffect) -> Result<(), String> {
         let old = self.settings();
-        let classified = self.store.update(new.clone())?;
+        let mut classified = self.store.update(new.clone())?;
+        // The speed tier is in session.create: crossing it reconnects.
+        if classified == SettingsChange::Nothing && app::speed_tier(&old) != app::speed_tier(&new) {
+            classified = SettingsChange::Reconnect;
+        }
         let change = match (change, classified) {
             (SettingsChange::Restart, _) | (_, SettingsChange::Restart) => SettingsChange::Restart,
             (SettingsChange::Reconnect, _) | (_, SettingsChange::Reconnect) => SettingsChange::Reconnect,
