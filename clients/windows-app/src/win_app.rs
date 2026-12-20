@@ -146,6 +146,15 @@ enum Later {
     UpdateAsk(UpdateAct),
 }
 
+/// "Use my ChatGPT plan" under way (`App::chatgpt_sign_in`).
+struct ChatGptSignIn {
+    cancel: crate::host::Cancel,
+    /// The sign-in page Codex printed, once it did.
+    url: Arc<Mutex<Option<String>>>,
+    /// A click opened that page (the next click cancels).
+    opened: bool,
+}
+
 struct App {
     hwnd: HWND,
     paths: Paths,
@@ -208,9 +217,9 @@ struct App {
     speech: Arc<Mutex<voice::speech_models::SpeechInstall>>,
     speech_cancel: Option<crate::host::Cancel>,
     speech_checked: bool,
-    /// "Use my ChatGPT plan" in progress: its Stop and the sign-in page
-    /// Codex printed.
-    chatgpt: Option<(crate::host::Cancel, Arc<Mutex<Option<String>>>)>,
+    /// "Use my ChatGPT plan" in progress: its Stop, the sign-in page
+    /// Codex printed, and whether a click opened it.
+    chatgpt: Option<ChatGptSignIn>,
     first_look_running: bool,
 }
 
@@ -1432,24 +1441,40 @@ impl App {
     }
 
     /// "Use my ChatGPT plan": `codex login` when Codex is not signed in
-    /// with ChatGPT (on a job thread, Stop by clicking again), then the
-    /// ChatGPT plan provider. The sign-in page Codex prints is opened on
-    /// the user's click (the button, pressed again while it waits).
+    /// with ChatGPT (on a job thread), then the ChatGPT plan provider.
+    /// Clicks while it runs alternate (`agent_cli::sign_in_click`): the
+    /// sign-in page Codex printed is opened on the first click after it
+    /// appears, and any other click stops the sign-in.
     fn chatgpt_sign_in(&mut self) -> Result<Option<String>, String> {
-        if let Some((cancel, url)) = &self.chatgpt {
-            let url = url.lock().ok().and_then(|u| u.clone());
-            return match url {
-                Some(u) => pages::permissions::open_link(&u)
-                    .map(|_| Some("Finish signing in on OpenAI's page; Freefall waits.".into())),
-                None => {
-                    cancel.cancel();
-                    Ok(Some("Sign-in cancelled.".into()))
+        use store::agent_cli::{SignInClick, sign_in_click};
+        let url = self
+            .chatgpt
+            .as_ref()
+            .and_then(|c| c.url.lock().ok().and_then(|u| u.clone()));
+        let opened = self.chatgpt.as_ref().is_some_and(|c| c.opened);
+        match sign_in_click(self.chatgpt.is_some(), url.as_deref(), opened) {
+            SignInClick::OpenPage(u) => {
+                pages::permissions::open_link(&u)?;
+                if let Some(c) = self.chatgpt.as_mut() {
+                    c.opened = true;
                 }
-            };
+                return Ok(Some(store::agent_cli::SIGN_IN_PAGE_OPENED.into()));
+            }
+            SignInClick::Cancel => {
+                if let Some(c) = &self.chatgpt {
+                    c.cancel.cancel();
+                }
+                return Ok(Some(store::agent_cli::SIGN_IN_CANCELLING.into()));
+            }
+            SignInClick::Start => {}
         }
         let cancel = crate::host::Cancel::new();
         let url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        self.chatgpt = Some((cancel.clone(), url.clone()));
+        self.chatgpt = Some(ChatGptSignIn {
+            cancel: cancel.clone(),
+            url: url.clone(),
+            opened: false,
+        });
         let (jobs, target) = (self.jobs.clone(), self.hwnd.0 as isize);
         spawn_job(
             &self.jobs,
@@ -1461,9 +1486,7 @@ impl App {
                     }
                     if let Ok(mut q) = jobs.lock() {
                         q.push_back(Box::new(|| {
-                            pages::background_done(Some(
-                                "Codex printed OpenAI's sign-in page: click Use my ChatGPT plan again to open it.",
-                            ))
+                            pages::background_done(Some(store::agent_cli::SIGN_IN_URL_READY))
                         }));
                     }
                     wake(target, WM_APP_JOB);
@@ -1492,9 +1515,7 @@ impl App {
                 pages::background_done(Some(&line));
             },
         );
-        Ok(Some(
-            store::agent_cli::SignIn::Unchecked.summary().to_string() + "\u{2026}",
-        ))
+        Ok(Some(store::agent_cli::SIGN_IN_STARTED.into()))
     }
 
     /// The first look (onboarding's agent page): its own brain with the
@@ -1583,7 +1604,7 @@ impl App {
         for c in [&self.update_cancel, &self.speech_cancel]
             .into_iter()
             .flatten()
-            .chain(self.chatgpt.as_ref().map(|c| &c.0))
+            .chain(self.chatgpt.as_ref().map(|c| &c.cancel))
         {
             c.cancel();
         }

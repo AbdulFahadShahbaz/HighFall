@@ -240,6 +240,38 @@ pub fn sign_in_failure(exit_code: Option<i32>, timed_out: bool, cancelled: bool,
     })
 }
 
+/// What a click on "Use my ChatGPT plan" does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInClick {
+    /// Nothing under way: check Codex and run `codex login`.
+    Start,
+    /// Codex printed OpenAI's page and no click opened it yet: open it.
+    OpenPage(String),
+    /// A sign-in is under way (no page yet, or the page already opened):
+    /// stop it.
+    Cancel,
+}
+
+/// The click, from whether a sign-in is `running`, the page Codex printed
+/// (`url`) and whether a click already `opened` it: clicks alternate
+/// between opening the page once and stopping, so a sign-in can always be
+/// stopped, before the page appears and after.
+pub fn sign_in_click(running: bool, url: Option<&str>, opened: bool) -> SignInClick {
+    match (running, url) {
+        (false, _) => SignInClick::Start,
+        (true, Some(u)) if !opened => SignInClick::OpenPage(u.to_string()),
+        (true, _) => SignInClick::Cancel,
+    }
+}
+
+/// The line after a click (what the next one does).
+pub const SIGN_IN_STARTED: &str = "Checking for the Codex CLI\u{2026} Click Use my ChatGPT plan again to cancel.";
+pub const SIGN_IN_URL_READY: &str =
+    "Codex printed OpenAI's sign-in page: click Use my ChatGPT plan again to open it (once more cancels).";
+pub const SIGN_IN_PAGE_OPENED: &str =
+    "Finish signing in on OpenAI's page; Freefall waits. Click Use my ChatGPT plan again to cancel.";
+pub const SIGN_IN_CANCELLING: &str = "Cancelling the sign-in\u{2026}";
+
 // --- Finding a trusted CLI -------------------------------------------------
 
 /// The environment, by upper-case name (Windows names are case-insensitive).
@@ -664,6 +696,25 @@ fn child_env_on(env: &Env, cli: &str, win: bool) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_can_be_stopped_before_and_after_the_page_appears() {
+        assert_eq!(sign_in_click(false, None, false), SignInClick::Start);
+        assert_eq!(
+            sign_in_click(false, Some("https://auth.openai.com/x"), true),
+            SignInClick::Start
+        );
+        // Waiting for Codex: a click stops it.
+        assert_eq!(sign_in_click(true, None, false), SignInClick::Cancel);
+        // The page came: the next click opens it, the one after stops.
+        let u = "https://auth.openai.com/oauth/authorize?x=1";
+        assert_eq!(sign_in_click(true, Some(u), false), SignInClick::OpenPage(u.into()));
+        assert_eq!(sign_in_click(true, Some(u), true), SignInClick::Cancel);
+        for line in [SIGN_IN_STARTED, SIGN_IN_PAGE_OPENED] {
+            assert!(line.ends_with("again to cancel."), "{line}");
+        }
+        assert!(SIGN_IN_URL_READY.contains("open it") && SIGN_IN_URL_READY.contains("cancels"));
+    }
 
     /// A stand-in CLI that prints `line` and exits with `code`.
     fn fake_status(name: &str, line: &str, code: i32) -> std::process::Command {
