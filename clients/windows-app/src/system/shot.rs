@@ -38,7 +38,13 @@ pub fn file_name(name: &str) -> String {
     let s: String = name
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     let s = s.trim_matches('-').to_string();
     format!("{}.png", if s.is_empty() { "shot" } else { &s })
@@ -46,9 +52,7 @@ pub fn file_name(name: &str) -> String {
 
 /// Where the picture goes: `out` itself, or `out/<name>.png` for a folder.
 pub fn out_path(name: &str, out: &Path) -> PathBuf {
-    let is_png = out
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let is_png = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if out.is_dir() || !is_png {
         out.join(file_name(name))
     } else {
@@ -135,8 +139,8 @@ pub mod win {
             let mem = CreateCompatibleDC(Some(src));
             let bmp = CreateCompatibleBitmap(src, w, h);
             let old = SelectObject(mem, bmp.into());
-            let drawn = print_window(hwnd, mem)
-                || BitBlt(mem, 0, 0, w, h, Some(src), 0, 0, SRCCOPY | CAPTUREBLT).is_ok();
+            let drawn =
+                print_window(hwnd, mem) || BitBlt(mem, 0, 0, w, h, Some(src), 0, 0, SRCCOPY | CAPTUREBLT).is_ok();
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -190,7 +194,9 @@ pub mod win {
                 let encoder = factory
                     .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
                     .map_err(e("encoder"))?;
-                encoder.Initialize(&stream, WICBitmapEncoderNoCache).map_err(e("init"))?;
+                encoder
+                    .Initialize(&stream, WICBitmapEncoderNoCache)
+                    .map_err(e("init"))?;
                 let mut frame: Option<IWICBitmapFrameEncode> = None;
                 let mut props: Option<IPropertyBag2> = None;
                 encoder.CreateNewFrame(&mut frame, &mut props).map_err(e("frame"))?;
@@ -251,8 +257,14 @@ mod tests {
         assert_eq!(file_name("Settings / Voice"), "settings---voice.png");
         assert_eq!(file_name("command-box"), "command-box.png");
         assert_eq!(file_name("///"), "shot.png");
-        assert_eq!(out_path("box", Path::new("D:/shots/box.png")), PathBuf::from("D:/shots/box.png"));
-        assert_eq!(out_path("box", Path::new("D:/shots")), PathBuf::from("D:/shots").join("box.png"));
+        assert_eq!(
+            out_path("box", Path::new("D:/shots/box.png")),
+            PathBuf::from("D:/shots/box.png")
+        );
+        assert_eq!(
+            out_path("box", Path::new("D:/shots")),
+            PathBuf::from("D:/shots").join("box.png")
+        );
     }
 
     #[cfg(windows)]

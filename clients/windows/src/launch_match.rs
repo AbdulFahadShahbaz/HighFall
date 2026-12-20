@@ -241,8 +241,10 @@ fn mailto_ok(rest: &str) -> bool {
         return false;
     };
     let user_ok = !user.is_empty() && !user.contains(['@', '/', ':', ',', ';', '?', '&', '%']);
-    let domain_ok =
-        !domain.is_empty() && domain.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    let domain_ok = !domain.is_empty()
+        && domain
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'));
     let query_ok = query.is_none_or(|q| {
         q.split('&').all(|item| match item.split_once('=') {
             Some((k, _)) => matches!(k.to_ascii_lowercase().as_str(), "subject" | "body"),
@@ -359,7 +361,10 @@ mod tests {
                 draft: false
             })
         );
-        assert!(matches!(ok("HTTP://localhost:8080"), Ok(OpenPlan::Link { draft: false, .. })));
+        assert!(matches!(
+            ok("HTTP://localhost:8080"),
+            Ok(OpenPlan::Link { draft: false, .. })
+        ));
         assert!(matches!(
             ok("mailto:ann@example.com?subject=Hi&body=See%20you"),
             Ok(OpenPlan::Link { draft: true, .. })
@@ -385,13 +390,22 @@ mod tests {
     fn paths_folders_and_app_names() {
         let home = "C:\\Users\\u";
         assert_eq!(plan_open("C:\\Temp", home), Ok(OpenPlan::Path("C:\\Temp".into())));
-        assert_eq!(plan_open("d:/ffw/./x/../y", home), Ok(OpenPlan::Path("D:\\ffw\\y".into())));
+        assert_eq!(
+            plan_open("d:/ffw/./x/../y", home),
+            Ok(OpenPlan::Path("D:\\ffw\\y".into()))
+        );
         assert_eq!(plan_open("C:", home), Ok(OpenPlan::Path("C:\\".into())));
         assert_eq!(plan_open("~", home), Ok(OpenPlan::Path("C:\\Users\\u".into())));
-        assert_eq!(plan_open("~/Downloads", home), Ok(OpenPlan::Path("C:\\Users\\u\\Downloads".into())));
+        assert_eq!(
+            plan_open("~/Downloads", home),
+            Ok(OpenPlan::Path("C:\\Users\\u\\Downloads".into()))
+        );
         assert_eq!(plan_open("C:\\..\\..", home), Err(OPEN_NOT_FOUND), "above the root");
         assert_eq!(plan_open("\\\\server\\share", home), Err(OPEN_NOT_FOUND), "network");
-        assert_eq!(plan_open("Downloads", home), Ok(OpenPlan::Known(KnownFolder::Downloads)));
+        assert_eq!(
+            plan_open("Downloads", home),
+            Ok(OpenPlan::Known(KnownFolder::Downloads))
+        );
         assert_eq!(plan_open(" Home Folder ", home), Ok(OpenPlan::Known(KnownFolder::Home)));
         assert_eq!(plan_open("movies", home), Ok(OpenPlan::Known(KnownFolder::Videos)));
         assert_eq!(plan_open("Notepad", home), Ok(OpenPlan::App("Notepad".into())));
@@ -404,7 +418,9 @@ mod tests {
     #[test]
     fn app_ids_tell_package_apps_from_programs() {
         assert!(is_package_app_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
-        assert!(!is_package_app_id("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe"));
+        assert!(!is_package_app_id(
+            "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe"
+        ));
         assert_eq!(
             exe_of_app_id("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\Notepad.EXE").as_deref(),
             Some("notepad.exe")

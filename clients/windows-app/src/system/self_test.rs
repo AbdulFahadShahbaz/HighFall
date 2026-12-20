@@ -139,7 +139,10 @@ impl Brain {
             }
             Some(Incoming::Binary(b)) => {
                 let (kind, _, seq, payload) = media::decode(&b)?;
-                Ok(("media".into(), json!({"kind": kind as u8, "seq": seq, "len": payload.len()})))
+                Ok((
+                    "media".into(),
+                    json!({"kind": kind as u8, "seq": seq, "len": payload.len()}),
+                ))
             }
             Some(Incoming::Closed) => Err("the client closed".into()),
             None => Err("the client sent nothing".into()),
@@ -147,7 +150,11 @@ impl Brain {
     }
     fn expect(&mut self, kind: &str) -> Result<Value, String> {
         let (k, d) = self.next()?;
-        if k == kind { Ok(d) } else { Err(format!("expected {kind}, got {k}: {d}")) }
+        if k == kind {
+            Ok(d)
+        } else {
+            Err(format!("expected {kind}, got {k}: {d}"))
+        }
     }
 }
 
@@ -161,7 +168,10 @@ fn check_session() -> Result<String, String> {
     cfg.mode = Mode::Drive;
     cfg.drive_consent = true;
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_self", "brain": "freefall/self-test"}))?;
+    brain.say(
+        "session.created",
+        json!({"session": "s_self", "brain": "freefall/self-test"}),
+    )?;
     let mut c = Client::new(cfg, client_end, backends);
     c.start(Duration::from_secs(2))?;
     let create = brain.expect(ev::SESSION_CREATE)?;
@@ -297,10 +307,22 @@ mod tests {
         let r = read_result(&dir).expect("result.json");
         assert_eq!(code, 0, "{r:#}");
         assert_eq!(r["ok"], true);
-        let names: Vec<&str> = r["checks"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = r["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
         assert_eq!(
             names,
-            ["profile", "session", "password-mask", "frame-gate", "open-rules", "update-answer"]
+            [
+                "profile",
+                "session",
+                "password-mask",
+                "frame-gate",
+                "open-rules",
+                "update-answer"
+            ]
         );
         assert!(dir.join("profile").join("settings.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);

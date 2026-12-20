@@ -74,9 +74,7 @@ impl<P: SecureProbe, C: Clock> MaskFilter<P, C> {
             self.scanned_at = Some(now);
             self.scanned_region = Some(region);
         }
-        let fresh = self
-            .scanned_at
-            .is_some_and(|at| now >= at && now - at <= SCAN_FRESH_MS);
+        let fresh = self.scanned_at.is_some_and(|at| now >= at && now - at <= SCAN_FRESH_MS);
         let r = secure_mask::apply(img, region, focus, &self.scanned, fresh);
         match r {
             Ok(()) => self.held_in_a_row = 0,
@@ -182,9 +180,9 @@ pub use win::*;
 mod win {
     use std::time::Duration;
 
+    use freefall_client_core::Client;
     use freefall_client_core::backend::{Clipboard, Opener};
     use freefall_client_core::transport::Transport;
-    use freefall_client_core::Client;
     use freefall_windows::secure_mask::FocusProbe;
     use freefall_windows::win::capture::FrameFilter;
     use freefall_windows::win::clipboard_image::WinClipboard;
@@ -202,7 +200,9 @@ mod win {
 
     impl UiaProbe {
         pub fn new() -> Result<Self, String> {
-            Ok(UiaProbe { scan: SecureScan::new()? })
+            Ok(UiaProbe {
+                scan: SecureScan::new()?,
+            })
         }
     }
 

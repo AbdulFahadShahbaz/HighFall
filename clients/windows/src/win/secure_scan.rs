@@ -5,20 +5,20 @@
 //!   cached call), with IUIAutomation2 connection and transaction timeouts.
 //!   Any failure is `Unknown`, and `secure_mask::decide` then holds the
 //!   frame: the safe side, never an unmasked frame.
-//! - `scan`: the other password fields of the given windows, walked in the
-//!   control view with a node budget and a deadline (breadth first, so the
-//!   shallow fields of every window come before a deep subtree of one).
+//! - `scan`: the other password fields of the given windows: one FindAll
+//!   (IsPassword, descendants) per window, topmost window first, within a
+//!   result budget and a deadline.
 //!
 //! Rects are `[x, y, w, h]` in global physical pixels (the process is
 //! per-monitor DPI aware, see `win::init`). No field value is ever read.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationTreeWalker, UIA_BoundingRectanglePropertyId, UIA_IsPasswordPropertyId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_IsPasswordPropertyId,
 };
 use windows::core::Interface;
 
@@ -27,11 +27,9 @@ use crate::secure_mask::FocusProbe;
 
 /// The focus read's default timeout (the capture loop's budget per frame).
 pub const FOCUS_TIMEOUT: Duration = Duration::from_millis(150);
-/// The background scan's default bounds.
-pub const SCAN_NODES: usize = 4000;
+/// The background scan's default bounds: password fields kept, time.
+pub const SCAN_NODES: usize = 64;
 pub const SCAN_DEADLINE: Duration = Duration::from_millis(400);
-/// Windows deeper than this are not walked (menus inside menus...).
-const MAX_DEPTH: usize = 48;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("secure scan: {what}: {e}")
@@ -42,7 +40,8 @@ pub struct SecureScan {
     /// Present on Windows 8 and later: the per-call timeouts.
     uia2: Option<IUIAutomation2>,
     cache: IUIAutomationCacheRequest,
-    walker: IUIAutomationTreeWalker,
+    /// IsPassword == true.
+    password: IUIAutomationCondition,
 }
 
 impl SecureScan {
@@ -62,12 +61,14 @@ impl SecureScan {
             cache
                 .AddProperty(UIA_BoundingRectanglePropertyId)
                 .map_err(err("cache property"))?;
-            let walker = uia.ControlViewWalker().map_err(err("walker"))?;
+            let password = uia
+                .CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
+                .map_err(err("condition"))?;
             Ok(SecureScan {
                 uia,
                 uia2,
                 cache,
-                walker,
+                password,
             })
         }
     }
@@ -108,45 +109,39 @@ impl SecureScan {
     }
 
     /// Password fields of `hwnds` (top-level windows), `[x, y, w, h]` in
-    /// global pixels, within `budget_nodes` elements and `deadline`.
+    /// global pixels: at most `budget_nodes` fields, within `deadline`.
+    /// One FindAll per window: the provider filters on IsPassword in its
+    /// own process (one cross-process call, however deep the field sits),
+    /// bounded by the transaction timeout of what is left of the deadline.
     pub fn scan(&mut self, hwnds: &[isize], budget_nodes: usize, deadline: Duration) -> Vec<[f64; 4]> {
         let end = Instant::now() + deadline;
-        self.set_timeout(deadline.min(Duration::from_millis(250)));
         let mut found = Vec::new();
-        let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
         for h in hwnds {
-            // SAFETY: a cached read of a window handle (a gone window fails).
-            if let Ok(e) = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(*h), &self.cache) } {
-                queue.push_back((e, 0));
-            }
-        }
-        let mut seen = 0usize;
-        while let Some((e, depth)) = queue.pop_front() {
-            if seen >= budget_nodes || Instant::now() >= end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || found.len() >= budget_nodes {
                 break;
             }
-            seen += 1;
-            // SAFETY: cached reads and walker steps on this thread's client.
+            self.set_timeout(left);
+            // SAFETY: reads through this thread's client; a gone window fails.
+            let hits = unsafe {
+                self.uia
+                    .ElementFromHandle(probe::hwnd(*h))
+                    .and_then(|e| e.FindAllBuildCache(TreeScope_Descendants, &self.password, &self.cache))
+            };
+            let Ok(hits) = hits else { continue };
+            // SAFETY: cached reads of the array this call returned.
             unsafe {
-                if e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false)
-                    && let Ok(r) = e.CachedBoundingRectangle()
-                {
-                    let r = rect(r.left, r.top, r.right, r.bottom);
-                    if r[2] > 0.0 && r[3] > 0.0 && !found.contains(&r) {
-                        found.push(r);
-                    }
-                    continue; // nothing under a password field matters
-                }
-                if depth >= MAX_DEPTH {
-                    continue;
-                }
-                let mut child = self.walker.GetFirstChildElementBuildCache(&e, &self.cache).ok();
-                while let Some(c) = child {
-                    if queue.len() + seen >= budget_nodes || Instant::now() >= end {
+                let n = hits.Length().unwrap_or(0).max(0);
+                for i in 0..n {
+                    if found.len() >= budget_nodes {
                         break;
                     }
-                    child = self.walker.GetNextSiblingElementBuildCache(&c, &self.cache).ok();
-                    queue.push_back((c, depth + 1));
+                    if let Ok(r) = hits.GetElement(i).and_then(|e| e.CachedBoundingRectangle()) {
+                        let r = rect(r.left, r.top, r.right, r.bottom);
+                        if r[2] > 0.0 && r[3] > 0.0 && !found.contains(&r) {
+                            found.push(r);
+                        }
+                    }
                 }
             }
         }

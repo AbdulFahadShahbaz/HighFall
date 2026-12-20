@@ -27,10 +27,10 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{OpenResult, Opener};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::{
-    ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents,
+    AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Public, FOLDERID_Videos,
     IApplicationActivationManager, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
-    SHGetKnownFolderPath, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW, AO_NONE,
+    SHGetKnownFolderPath, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
@@ -78,7 +78,8 @@ impl Opener for WinOpener {
                 let _ = tx.send(r);
             })
             .map_err(|e| format!("open_failed: {e}"))?;
-        rx.recv_timeout(OPEN_TIMEOUT).unwrap_or_else(|_| Err("open_timeout".into()))
+        rx.recv_timeout(OPEN_TIMEOUT)
+            .unwrap_or_else(|_| Err("open_timeout".into()))
     }
 }
 

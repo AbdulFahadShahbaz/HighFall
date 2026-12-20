@@ -12,7 +12,9 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICConvertBitmapSource,
     WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -188,7 +190,10 @@ mod tests {
         assert_eq!(u16::from_le_bytes([d[14], d[15]]), 32);
         assert_eq!(u32at(16), 3, "BI_BITFIELDS");
         assert_eq!(u32at(20), 16);
-        assert_eq!((u32at(40), u32at(44), u32at(48), u32at(52)), (0xFF0000, 0xFF00, 0xFF, 0xFF00_0000));
+        assert_eq!(
+            (u32at(40), u32at(44), u32at(48), u32at(52)),
+            (0xFF0000, 0xFF00, 0xFF, 0xFF00_0000)
+        );
         assert_eq!(u32at(56), 0x7352_4742, "sRGB");
         assert_eq!(u32at(108), 4);
         // The first stored row is the bottom one.

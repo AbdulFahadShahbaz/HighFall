@@ -138,10 +138,15 @@ pub fn parse_update_for(json: &str, current: &str) -> Result<UpdateInfo, String>
     Ok(match raw.status.as_str() {
         "up_to_date" => UpdateInfo::UpToDate(raw.message.unwrap_or_else(|| "Freefall is up to date.".into())),
         "no_key" => UpdateInfo::NoKey {
-            message: raw.message.unwrap_or_else(|| "This build cannot verify updates.".into()),
+            message: raw
+                .message
+                .unwrap_or_else(|| "This build cannot verify updates.".into()),
             releases_url: releases,
         },
-        "no_build" => UpdateInfo::NoBuild(raw.message.unwrap_or_else(|| "There is no build for this computer.".into())),
+        "no_build" => UpdateInfo::NoBuild(
+            raw.message
+                .unwrap_or_else(|| "There is no build for this computer.".into()),
+        ),
         "error" => failed(raw.error.as_deref().unwrap_or(UNREADABLE)),
         "available" | "downloaded" => {
             let (Some(v), Some(tag), Some(asset)) = (raw.version, raw.tag, raw.asset) else {
@@ -213,7 +218,19 @@ pub fn check_args(current: &str) -> Vec<String> {
 
 pub fn download_args(current: &str, dir: &Path) -> Vec<String> {
     let mut a: Vec<String> = MODULE.iter().map(|s| s.to_string()).collect();
-    a.extend(["download", "--json", "--progress", "--current", current, "--platform", PLATFORM, "--to"].map(String::from));
+    a.extend(
+        [
+            "download",
+            "--json",
+            "--progress",
+            "--current",
+            current,
+            "--platform",
+            PLATFORM,
+            "--to",
+        ]
+        .map(String::from),
+    );
     a.push(dir.display().to_string());
     a
 }
@@ -238,12 +255,7 @@ pub fn check(r: &mut dyn UpdateRunner, current: &str) -> UpdateInfo {
     }
 }
 
-pub fn download(
-    r: &mut dyn UpdateRunner,
-    current: &str,
-    dir: &Path,
-    progress: &mut dyn FnMut(u64, u64),
-) -> UpdateInfo {
+pub fn download(r: &mut dyn UpdateRunner, current: &str, dir: &Path, progress: &mut dyn FnMut(u64, u64)) -> UpdateInfo {
     match r.run(&download_args(current, dir), Duration::from_secs(1800), progress) {
         None => UpdateInfo::Failed {
             message: "The download did not finish. Try again later.".into(),
@@ -345,9 +357,7 @@ pub enum Trigger {
 pub fn should_check(t: Trigger, daily_opt_in: bool, last_check_s: Option<u64>, now_s: u64) -> bool {
     match t {
         Trigger::User => true,
-        Trigger::Daily => {
-            daily_opt_in && last_check_s.is_none_or(|last| now_s < last || now_s - last >= 24 * 3600)
-        }
+        Trigger::Daily => daily_opt_in && last_check_s.is_none_or(|last| now_s < last || now_s - last >= 24 * 3600),
     }
 }
 
@@ -421,7 +431,10 @@ pub fn menu_enabled(p: &Phase) -> bool {
 pub fn download_question(o: &Offer) -> (String, String) {
     let mb = o.asset.size as f64 / 1_000_000.0;
     (
-        format!("Freefall {} is available (you have {}). Download?", o.version, o.current),
+        format!(
+            "Freefall {} is available (you have {}). Download?",
+            o.version, o.current
+        ),
         format!("{mb:.1} MB from GitHub. Freefall checks its signature before anything is installed."),
     )
 }
@@ -451,6 +464,12 @@ pub struct UpdateState {
     pub installed_msi: String,
     /// The MSI of `from_version`, when an earlier update kept it.
     pub previous_msi: Option<String>,
+    /// The signer `installed_msi` carried (the manifest's publisher).
+    #[serde(default)]
+    pub installed_publisher: String,
+    /// The signer `previous_msi` carried: checked again before going back.
+    #[serde(default)]
+    pub previous_publisher: Option<String>,
     pub launches: u32,
     pub brain_failures: u32,
     pub healthy: bool,
@@ -502,10 +521,11 @@ impl Installer {
         std::fs::rename(&tmp, self.state_path()).map_err(|e| e.to_string())
     }
 
-    /// Before installing `msi` (verified) over `from`: keep it as
-    /// `kept\<to>.msi`, keep the MSI of `from` if an earlier update left it,
-    /// drop every other kept MSI and the download, and write the state.
-    pub fn stage(&self, msi: &Path, from: &str, to: &str) -> Result<UpdateState, String> {
+    /// Before installing `msi` (verified, signed by `publisher`) over
+    /// `from`: keep it as `kept\<to>.msi`, keep the MSI of `from` if an
+    /// earlier update left it, drop every other kept MSI and the download,
+    /// and write the state.
+    pub fn stage(&self, msi: &Path, from: &str, to: &str, publisher: &str) -> Result<UpdateState, String> {
         if parse_version(to).is_none() || parse_version(from).is_none() {
             return Err("bad version".into());
         }
@@ -518,6 +538,12 @@ impl Installer {
         }
         let previous = kept.join(format!("{from}.msi"));
         let previous = previous.is_file().then(|| previous.display().to_string());
+        // The publisher of `from`'s MSI: what the last state said it was.
+        let previous_publisher = self
+            .load()
+            .filter(|s| s.to_version == from)
+            .map(|s| s.installed_publisher)
+            .filter(|p| !p.is_empty());
         if let Ok(rd) = std::fs::read_dir(&kept) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
@@ -532,6 +558,8 @@ impl Installer {
             to_version: to.into(),
             installed_msi: installed.display().to_string(),
             previous_msi: previous,
+            installed_publisher: publisher.into(),
+            previous_publisher,
             ..Default::default()
         };
         self.save(&s)?;
@@ -574,17 +602,81 @@ impl Installer {
         }
     }
 
-    /// "Go back to vX": the version and its kept MSI, when offered.
-    pub fn rollback(&self) -> Option<(String, PathBuf)> {
+    /// "Go back to vX": the version, its kept MSI and the signer it must
+    /// still carry, when offered.
+    pub fn rollback(&self) -> Option<(String, PathBuf, String)> {
         let s = self.load()?;
         let p = PathBuf::from(s.previous_msi?);
-        (!s.healthy && s.brain_failures >= FAILURES_BEFORE_ROLLBACK && p.is_file()).then_some((s.from_version, p))
+        let publisher = s.previous_publisher.filter(|p| !p.is_empty())?;
+        (!s.healthy && s.brain_failures >= FAILURES_BEFORE_ROLLBACK && p.is_file()).then_some((
+            s.from_version,
+            p,
+            publisher,
+        ))
     }
 
     /// After "Later" or a failed install: the download goes.
     pub fn clean_downloads(&self) {
         let _ = std::fs::remove_dir_all(self.downloads_dir());
     }
+}
+
+// --- The install step, in order -------------------------------------------
+
+/// What blocks a restart right now (see [`may_install`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Busy {
+    pub task: bool,
+    pub confirm_open: bool,
+    pub held_keys: bool,
+    pub pending_text: bool,
+}
+
+/// The only way to install a downloaded update, in this order: the gate
+/// (nothing under way), the signature (`verify(msi, publisher)`, normally
+/// `win_trust::verify_msi`), staging (the MSI kept, the way back
+/// recorded), the kept file checked again, then `schedule(kept_msi)`
+/// (normally [`schedule_install`] with this exe). Nothing is staged or
+/// scheduled unless every earlier step passed. On Ok the caller quits.
+pub fn install_downloaded(
+    offer: &Offer,
+    busy: Busy,
+    inst: &Installer,
+    verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+    schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<UpdateState, String> {
+    install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
+    let path = offer.path.as_deref().filter(|p| is_absolute_msi(p)).ok_or(UNREADABLE)?;
+    let publisher = offer
+        .asset
+        .publisher
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or(NO_PUBLISHER)?;
+    verify(Path::new(path), publisher)?;
+    let state = inst.stage(Path::new(path), &offer.current, &offer.version, publisher)?;
+    let kept = PathBuf::from(&state.installed_msi);
+    verify(&kept, publisher)?;
+    schedule(&kept)?;
+    Ok(state)
+}
+
+/// "Go back to vX": the same order for the kept MSI of the version before.
+/// (Windows Installer refuses an older MSI over a newer one unless the
+/// package allows downgrades: packaging, P0.)
+pub fn install_rollback(
+    busy: Busy,
+    inst: &Installer,
+    verify: &mut dyn FnMut(&Path, &str) -> Result<(), String>,
+    schedule: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    install_gate(busy.task, busy.confirm_open, busy.held_keys, busy.pending_text)?;
+    let (version, msi, publisher) = inst
+        .rollback()
+        .ok_or("The previous version is no longer on this computer.")?;
+    verify(&msi, &publisher)?;
+    schedule(&msi)?;
+    Ok(version)
 }
 
 // --- Install after exit ---------------------------------------------------
@@ -597,7 +689,11 @@ pub fn base64(bytes: &[u8]) -> String {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
         out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     out
@@ -706,7 +802,16 @@ mod tests {
     #[test]
     fn versions_compare_strictly() {
         assert_eq!(parse_version("1.2.3"), Some((1, 2, 3)));
-        for bad in ["v1.2.3", "1.2", "1.2.3.4", "01.2.3", "1.2.3-rc1", "1..3", "1234567.0.0", ""] {
+        for bad in [
+            "v1.2.3",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.2.3-rc1",
+            "1..3",
+            "1234567.0.0",
+            "",
+        ] {
             assert_eq!(parse_version(bad), None, "{bad}");
         }
         assert!(is_newer("0.4.0", "0.3.9") && is_newer("0.3.10", "0.3.9"));
@@ -716,15 +821,23 @@ mod tests {
     #[test]
     fn the_brains_answers_parse() {
         let info = parse_update_for(&available("0.4.0", Some("Freefall Labs")), "0.3.0").unwrap();
-        let UpdateInfo::Available(o) = info else { panic!("{info:?}") };
+        let UpdateInfo::Available(o) = info else {
+            panic!("{info:?}")
+        };
         assert_eq!((o.version.as_str(), o.tag.as_str()), ("0.4.0", "v0.4.0"));
         assert_eq!(o.asset.publisher.as_deref(), Some("Freefall Labs"));
         assert_eq!(o.asset.size, 52_000_000);
         assert!(o.notes_url.unwrap().starts_with("https://"));
 
         // The CLI prints warnings first sometimes; the last JSON line counts.
-        let noisy = format!("note: update feed is the local test feed\n{}\n", available("0.4.0", Some("F")));
-        assert!(matches!(parse_update_for(&noisy, "0.3.0"), Ok(UpdateInfo::Available(_))));
+        let noisy = format!(
+            "note: update feed is the local test feed\n{}\n",
+            available("0.4.0", Some("F"))
+        );
+        assert!(matches!(
+            parse_update_for(&noisy, "0.3.0"),
+            Ok(UpdateInfo::Available(_))
+        ));
 
         let up = r#"{"current":"0.3.0","message":"Freefall is up to date.","platform":"windows-x64","releases_url":"https://github.com/x/y/releases","status":"up_to_date"}"#;
         assert_eq!(
@@ -732,7 +845,13 @@ mod tests {
             Ok(UpdateInfo::UpToDate("Freefall is up to date.".into()))
         );
         let nokey = r#"{"current":"0.3.0","message":"This build has no update key, so it cannot verify updates. Download new versions from the releases page.","platform":"windows-x64","releases_url":"https://github.com/x/y/releases","status":"no_key"}"#;
-        assert!(matches!(parse_update_for(nokey, "0.3.0"), Ok(UpdateInfo::NoKey { releases_url: Some(_), .. })));
+        assert!(matches!(
+            parse_update_for(nokey, "0.3.0"),
+            Ok(UpdateInfo::NoKey {
+                releases_url: Some(_),
+                ..
+            })
+        ));
         let nobuild = r#"{"status":"no_build","version":"0.4.0","message":"Freefall 0.4.0 has no build for this computer (windows-x64)."}"#;
         assert!(matches!(parse_update_for(nobuild, "0.3.0"), Ok(UpdateInfo::NoBuild(_))));
         let err = r#"{"status":"error","current":"0.3.0","error":"The update's manifest is not signed, so the update was refused.","releases_url":"https://github.com/x/y/releases"}"#;
@@ -766,7 +885,9 @@ mod tests {
             v["path"] = path.into();
             parse_update_for(&v.to_string(), "0.3.0").unwrap()
         };
-        assert!(matches!(dl("C:\\Users\\u\\AppData\\Local\\Freefall\\Updates\\download\\Freefall-0.4.0-x64.msi"), UpdateInfo::Downloaded(o) if o.path.is_some()));
+        assert!(
+            matches!(dl("C:\\Users\\u\\AppData\\Local\\Freefall\\Updates\\download\\Freefall-0.4.0-x64.msi"), UpdateInfo::Downloaded(o) if o.path.is_some())
+        );
         assert!(matches!(dl("relative.msi"), UpdateInfo::Failed { .. }));
         assert!(matches!(dl("C:\\x\\setup.exe"), UpdateInfo::Failed { .. }));
         assert!(matches!(dl("C:\\x\\..\\y.msi"), UpdateInfo::Failed { .. }));
@@ -774,14 +895,28 @@ mod tests {
 
     #[test]
     fn progress_lines_and_arguments() {
-        assert_eq!(parse_progress(r#"{"progress": 1048576, "total": 52000000}"#), Some((1048576, 52000000)));
+        assert_eq!(
+            parse_progress(r#"{"progress": 1048576, "total": 52000000}"#),
+            Some((1048576, 52000000))
+        );
         assert_eq!(parse_progress(r#"{"progress": 1, "total": 0}"#), None);
         assert_eq!(parse_progress("note: something"), None);
         assert_eq!(percent(26, 52), 50);
         assert_eq!(percent(5, 0), 100);
         assert_eq!(
             check_args("0.3.0"),
-            ["-I", "-m", "freefall.cli", "update", "check", "--json", "--current", "0.3.0", "--platform", "windows-x64"]
+            [
+                "-I",
+                "-m",
+                "freefall.cli",
+                "update",
+                "check",
+                "--json",
+                "--current",
+                "0.3.0",
+                "--platform",
+                "windows-x64"
+            ]
         );
         let d = download_args("0.3.0", Path::new("D:/x/Updates/download"));
         assert_eq!(&d[4..7], ["download", "--json", "--progress"]);
@@ -819,7 +954,10 @@ mod tests {
         assert!(should_check(Trigger::Daily, true, None, 10 * day));
         assert!(!should_check(Trigger::Daily, true, Some(10 * day), 10 * day + 5));
         assert!(should_check(Trigger::Daily, true, Some(10 * day), 11 * day));
-        assert!(should_check(Trigger::Daily, true, Some(10 * day), 9 * day), "clock set back");
+        assert!(
+            should_check(Trigger::Daily, true, Some(10 * day), 9 * day),
+            "clock set back"
+        );
 
         let offer = match parse_update_for(&available("0.4.0", Some("F")), "0.3.0").unwrap() {
             UpdateInfo::Available(o) => o,
@@ -828,9 +966,15 @@ mod tests {
         let avail = UpdateInfo::Available(offer.clone());
         assert_eq!(next(&avail, Trigger::User), Next::AskToDownload);
         assert_eq!(next(&avail, Trigger::Daily), Next::NotifyOnly);
-        assert_eq!(next(&UpdateInfo::Downloaded(offer.clone()), Trigger::Daily), Next::AskToDownload);
+        assert_eq!(
+            next(&UpdateInfo::Downloaded(offer.clone()), Trigger::Daily),
+            Next::AskToDownload
+        );
         let up = UpdateInfo::UpToDate("Freefall is up to date.".into());
-        assert_eq!(next(&up, Trigger::User), Next::TellUser("Freefall is up to date.".into()));
+        assert_eq!(
+            next(&up, Trigger::User),
+            Next::TellUser("Freefall is up to date.".into())
+        );
         assert_eq!(next(&up, Trigger::Daily), Next::StayQuiet);
         let f = UpdateInfo::Failed {
             message: "no".into(),
@@ -839,8 +983,14 @@ mod tests {
         assert_eq!(next(&f, Trigger::Daily), Next::StayQuiet);
 
         assert_eq!(menu_title(&Phase::Idle), "Check for Updates…");
-        assert_eq!(menu_title(&Phase::Downloading(offer.clone(), 42)), "Downloading Freefall 0.4.0… 42%");
-        assert_eq!(menu_title(&Phase::Ready(offer.clone())), "Restart to Install Freefall 0.4.0…");
+        assert_eq!(
+            menu_title(&Phase::Downloading(offer.clone(), 42)),
+            "Downloading Freefall 0.4.0… 42%"
+        );
+        assert_eq!(
+            menu_title(&Phase::Ready(offer.clone())),
+            "Restart to Install Freefall 0.4.0…"
+        );
         assert!(menu_enabled(&Phase::Available(offer.clone())) && !menu_enabled(&Phase::Checking));
         assert!(download_question(&offer).1.starts_with("52.0 MB"));
         assert!(restart_question(&offer).1.contains("0.4.0"));
@@ -871,11 +1021,15 @@ mod tests {
         std::fs::create_dir_all(inst.downloads_dir()).unwrap();
         let dl = inst.downloads_dir().join("Freefall-0.4.0-x64.msi");
         std::fs::write(&dl, b"msi 0.4.0").unwrap();
-        let s = inst.stage(&dl, "0.3.0", "0.4.0").unwrap();
+        let s = inst.stage(&dl, "0.3.0", "0.4.0", "Freefall Labs").unwrap();
         assert!(s.previous_msi.is_none() && !dl.exists() && !inst.downloads_dir().exists());
         assert_eq!(std::fs::read(&s.installed_msi).unwrap(), b"msi 0.4.0");
         assert_eq!(inst.record_brain(false, "0.4.0"), Health::Watching(1));
-        assert_eq!(inst.record_brain(false, "0.4.0"), Health::Watching(2), "nothing to go back to");
+        assert_eq!(
+            inst.record_brain(false, "0.4.0"),
+            Health::Watching(2),
+            "nothing to go back to"
+        );
         assert_eq!(inst.rollback(), None);
 
         // Second update: 0.4.0's MSI is the way back.
@@ -883,7 +1037,7 @@ mod tests {
         let dl = inst.downloads_dir().join("Freefall-0.5.0-x64.msi");
         std::fs::write(&dl, b"msi 0.5.0").unwrap();
         std::fs::write(dir.join("Updates/kept/0.1.0.msi"), b"old").unwrap();
-        let s = inst.stage(&dl, "0.4.0", "0.5.0").unwrap();
+        let s = inst.stage(&dl, "0.4.0", "0.5.0", "Freefall Labs").unwrap();
         assert!(s.previous_msi.as_deref().unwrap().ends_with("0.4.0.msi"));
         assert!(!dir.join("Updates/kept/0.1.0.msi").exists(), "older MSIs go");
         inst.record_launch("0.5.0");
@@ -892,8 +1046,8 @@ mod tests {
         assert_eq!(inst.record_brain(true, "0.9.9"), Health::NothingPending);
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::Watching(1));
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::OfferRollback("0.4.0".into()));
-        let (v, p) = inst.rollback().unwrap();
-        assert_eq!(v, "0.4.0");
+        let (v, p, publisher) = inst.rollback().unwrap();
+        assert_eq!((v.as_str(), publisher.as_str()), ("0.4.0", "Freefall Labs"));
         assert_eq!(std::fs::read(p).unwrap(), b"msi 0.4.0");
         // A good start confirms it for good.
         let mut st = inst.load().unwrap();
@@ -902,7 +1056,7 @@ mod tests {
         assert_eq!(inst.record_brain(true, "0.5.0"), Health::Confirmed);
         assert_eq!(inst.record_brain(false, "0.5.0"), Health::Confirmed);
         assert_eq!(inst.rollback(), None);
-        assert!(inst.stage(&dl, "0.5", "0.6.0").is_err());
+        assert!(inst.stage(&dl, "0.5", "0.6.0", "Freefall Labs").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -927,5 +1081,75 @@ mod tests {
         // UTF-16LE of "a" is 61 00.
         assert_eq!(install_command("a").last().unwrap(), "YQA=");
         assert!(schedule_install(Path::new("D:/nope/x.msi"), Path::new("D:/nope/app.exe")).is_err());
+    }
+
+    #[test]
+    fn install_runs_gate_verify_stage_schedule_in_that_order() {
+        let dir = scratch("install");
+        let inst = Installer::new(dir.join("Updates"));
+        let offer_at = |path: &Path| {
+            let mut v: serde_json::Value = serde_json::from_str(&available("0.4.0", Some("Freefall Labs"))).unwrap();
+            v["status"] = "downloaded".into();
+            v["path"] = path.display().to_string().into();
+            match parse_update_for(&v.to_string(), "0.3.0").unwrap() {
+                UpdateInfo::Downloaded(o) => o,
+                other => panic!("{other:?}"),
+            }
+        };
+        let fresh = || {
+            std::fs::create_dir_all(inst.downloads_dir()).unwrap();
+            let p = inst.downloads_dir().join("Freefall-0.4.0-x64.msi");
+            std::fs::write(&p, b"msi").unwrap();
+            p
+        };
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let mut verify_ok = |p: &Path, who: &str| {
+            calls
+                .borrow_mut()
+                .push(format!("verify {} {who}", p.file_name().unwrap().to_string_lossy()));
+            Ok(())
+        };
+        let mut schedule_ok = |p: &Path| {
+            calls
+                .borrow_mut()
+                .push(format!("schedule {}", p.file_name().unwrap().to_string_lossy()));
+            Ok(())
+        };
+
+        // Busy: nothing verified, staged or scheduled.
+        let dl = fresh();
+        let busy = Busy {
+            task: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            install_downloaded(&offer_at(&dl), busy, &inst, &mut verify_ok, &mut schedule_ok),
+            Err(STOP_TASK_FIRST.to_string())
+        );
+        assert!(calls.borrow().is_empty() && dl.exists() && inst.load().is_none());
+
+        // A refused signature: nothing staged or scheduled, the file left alone.
+        let mut verify_no = |_: &Path, _: &str| Err("signed by someone else".to_string());
+        let r = install_downloaded(&offer_at(&dl), Busy::default(), &inst, &mut verify_no, &mut schedule_ok);
+        assert_eq!(r, Err("signed by someone else".into()));
+        assert!(calls.borrow().is_empty() && dl.exists() && inst.load().is_none());
+
+        // All good: verify, stage, verify the kept copy, schedule it.
+        let st = install_downloaded(&offer_at(&dl), Busy::default(), &inst, &mut verify_ok, &mut schedule_ok).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "verify Freefall-0.4.0-x64.msi Freefall Labs",
+                "verify 0.4.0.msi Freefall Labs",
+                "schedule 0.4.0.msi"
+            ]
+        );
+        assert_eq!(st.installed_publisher, "Freefall Labs");
+        assert!(!dl.exists());
+
+        // No way back after a first update.
+        let r = install_rollback(Busy::default(), &inst, &mut verify_ok, &mut schedule_ok);
+        assert!(r.unwrap_err().contains("no longer"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

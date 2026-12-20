@@ -23,7 +23,7 @@ pub mod win_trust;
 pub use elevation::foreground_elevated;
 pub use self_test::{run_self_test, run_self_test_with};
 pub use shot::shot;
-pub use updates::{UpdateInfo, may_install, parse_update, schedule_install};
+pub use updates::{UpdateInfo, install_downloaded, install_rollback, may_install, parse_update, schedule_install};
 pub use win_trust::verify_msi;
 
 /// F37: a crash report never carries the process heap (where microphone,

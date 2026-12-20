@@ -63,9 +63,11 @@ pub fn verify_msi(path: &Path, publisher: &str) -> Result<(), String> {
 
 #[cfg(not(any()))]
 fn signer_of(_path: &Path) -> Result<String, String> {
-    Err("This build of Freefall cannot check installer signatures, so the update was refused. Download it from \
+    Err(
+        "This build of Freefall cannot check installer signatures, so the update was refused. Download it from \
          the releases page."
-        .into())
+            .into(),
+    )
 }
 
 #[cfg(any())]
@@ -155,7 +157,15 @@ mod tests {
 
     #[test]
     fn verify_refuses_without_a_publisher_or_a_file() {
-        assert!(verify_msi(Path::new("D:/nope/x.msi"), "").unwrap_err().contains("who signed"));
-        assert!(verify_msi(Path::new("D:/nope/x.msi"), "Freefall").unwrap_err().contains("gone"));
+        assert!(
+            verify_msi(Path::new("D:/nope/x.msi"), "")
+                .unwrap_err()
+                .contains("who signed")
+        );
+        assert!(
+            verify_msi(Path::new("D:/nope/x.msi"), "Freefall")
+                .unwrap_err()
+                .contains("gone")
+        );
     }
 }
