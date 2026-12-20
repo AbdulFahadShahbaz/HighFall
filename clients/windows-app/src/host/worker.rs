@@ -47,6 +47,8 @@ pub const TARGET_GONE: &str =
     "The app you shared closed. Freefall waits for it to open again and never shares the full screen instead.";
 /// Said when audio or a request arrives with no session at all.
 pub const NOT_CONNECTED: &str = "Freefall is not connected to the brain yet.";
+/// A push to talk begun before the session opened: none of it was sent.
+pub const TALK_AGAIN: &str = "Freefall connected while you were talking; press talk again and say it once more.";
 /// Ink lasts this long when the brain gives no `ttl_ms`.
 pub const INK_TTL_MS: u32 = 1500;
 /// Ink's colour when the brain gives none.
@@ -139,6 +141,11 @@ pub struct Worker<F: SessionFactory> {
     /// How many texts wait for a session (the queue's length), shared with
     /// the UI: installing or rolling back now would lose them.
     queued: Arc<AtomicUsize>,
+    /// The push to talk under way began with no session (its press only
+    /// asked for one): none of it is sent, even if the session opens while
+    /// it records, so the brain never plans from the tail of what was said
+    /// (or from what a stop before the session should have cut).
+    talk_unheard: bool,
     done: bool,
 }
 
@@ -257,6 +264,7 @@ impl<F: SessionFactory> Worker<F> {
             was_ready: false,
             status: Arc::new(Mutex::new(ConnStatus::Off)),
             queued: Arc::new(AtomicUsize::new(0)),
+            talk_unheard: false,
             done: false,
         }
     }
@@ -406,7 +414,9 @@ impl<F: SessionFactory> Worker<F> {
             HostCommand::AudioBegin => {
                 // The user pressed talk: a new request (Mac `startListening`
                 // -> `resumeInput`). Only this resumes; AudioEnd never does.
-                // With no session, it is tried now (Mac `connect()`).
+                // With no session, it is tried now (Mac `connect()`), and
+                // this recording waits for the next press.
+                self.talk_unheard = self.live.is_none();
                 match self.live.as_mut() {
                     Some(l) => resume_after_stop(l),
                     None if self.spec.is_some() && self.retry_at.is_none() => self.retry_at = Some(now),
@@ -417,12 +427,21 @@ impl<F: SessionFactory> Worker<F> {
                 let Some(l) = self.live.as_ref() else {
                     return; // the talk ends with AudioEnd, which says so
                 };
+                if self.talk_unheard && !l.live_on {
+                    return; // begun before the session: AudioEnd says so
+                }
                 if l.client.stopped() && !l.live_on {
                     return; // a recording the user stopped goes nowhere
                 }
                 self.with_client(|c| c.send_audio(&pcm));
             }
             HostCommand::AudioEnd { pointer: p } => {
+                if std::mem::take(&mut self.talk_unheard) && self.live.is_some() {
+                    // The session opened while it recorded: only part of it
+                    // reached the brain, so nothing is planned from it.
+                    self.post(HostEvent::Notice(TALK_AGAIN.into()));
+                    return;
+                }
                 let Some(l) = self.live.as_mut() else {
                     self.post(HostEvent::Notice(NOT_CONNECTED.into()));
                     return;
@@ -437,6 +456,7 @@ impl<F: SessionFactory> Worker<F> {
                 self.with_client(|c| c.audio_end(point(p)));
             }
             HostCommand::LiveStart { provider, speak } => {
+                self.talk_unheard = false; // Live's audio is its own
                 // Live after a stop: the user asked again, so frames and
                 // commands flow again (Mac `startLive` clears `stopped`).
                 if let Some(l) = self.live.as_mut() {
@@ -1631,6 +1651,57 @@ mod tests {
         let sent = b.drain();
         assert!(sent.iter().any(|(k, _)| k == "media"), "{sent:?}");
         assert!(sent.iter().any(|(k, _)| k == ev::INPUT_AUDIO_END), "{sent:?}");
+    }
+
+    #[test]
+    fn a_talk_begun_before_the_session_is_never_planned_from_its_tail() {
+        let mut r = Rig::new("talk-unsessioned", true);
+        // A spec, but no session yet (the brain is still starting).
+        r.fail.store(1, Ordering::SeqCst);
+        r.w.handle(HostCommand::Connect(spec()));
+        r.w.tick();
+        r.events();
+        // The press asks for a session; its first chunks go nowhere.
+        r.w.handle(HostCommand::AudioBegin);
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        // The session opens while the user is still talking.
+        r.clock.advance(60_000);
+        r.ticks(1);
+        let mut b = r.brain();
+        b.expect(ev::SESSION_CREATE);
+        b.drain();
+        r.events();
+        // The rest of that recording and its end are not sent: the brain
+        // would plan from the tail of what was said.
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        r.w.handle(HostCommand::AudioEnd { pointer: None });
+        let sent = b.drain();
+        assert!(!sent.iter().any(|(k, _)| k == "media"), "{sent:?}");
+        assert!(!sent.iter().any(|(k, _)| k == ev::INPUT_AUDIO_END), "{sent:?}");
+        assert!(
+            r.events()
+                .iter()
+                .any(|e| matches!(e, HostEvent::Notice(n) if n == TALK_AGAIN))
+        );
+        // The next press, with the session open, is heard.
+        r.w.handle(HostCommand::AudioBegin);
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        r.w.handle(HostCommand::AudioEnd { pointer: None });
+        let sent = b.drain();
+        assert!(sent.iter().any(|(k, _)| k == "media"), "{sent:?}");
+        assert!(sent.iter().any(|(k, _)| k == ev::INPUT_AUDIO_END), "{sent:?}");
+        // Live's audio is never held back by a talk begun without a session.
+        r.w.handle(HostCommand::Disconnect);
+        r.w.handle(HostCommand::AudioBegin);
+        let (mut b, _) = r.open(spec());
+        b.drain();
+        r.w.handle(HostCommand::LiveStart {
+            provider: Some("gemini-live".into()),
+            speak: true,
+        });
+        b.expect(ev::LIVE_START);
+        r.w.handle(HostCommand::AudioChunk(vec![0; 1920]));
+        assert!(b.drain().iter().any(|(k, _)| k == "media"), "Live audio flows");
     }
 
     #[test]
