@@ -3,11 +3,7 @@
 //! switch (`...\Explorer\StartupApproved\Run`) is respected: when the user
 //! turned Freefall off there, the app says so instead of overriding it.
 //!
-//! The registry calls need the `Win32_System_Registry` feature of the
-//! `windows` crate, which windows-app/Cargo.toml does not enable yet: they
-//! are compiled out (`cfg(all(windows, any()))`) until P0 adds the feature
-//! and replaces `all(windows, any())` with `windows` in this file. Until then the
-//! functions answer Err([`NOT_IN_THIS_BUILD`]).
+//! Off Windows the functions answer Err([`NOT_IN_THIS_BUILD`]).
 
 use std::path::Path;
 
@@ -133,8 +129,6 @@ pub fn format_os_version(
     Some(s)
 }
 
-// TODO(P0): enable `Win32_System_Registry` in windows-app/Cargo.toml, then
-// replace `all(windows, any())` with `windows` in this file.
 #[cfg(windows)]
 mod imp {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};

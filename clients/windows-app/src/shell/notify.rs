@@ -2,10 +2,9 @@
 //! app's AppUserModelID, falling back to a balloon from the tray icon.
 //! Used when the companion overlay is hidden (showBuddy off) or not up.
 //!
-//! The toast XML and the text limits are pure. Toasts need the WinRT
-//! `UI_Notifications` and `Data_Xml_Dom` features of the `windows` crate,
-//! which this crate does not enable yet: that code is behind `cfg(any())`
-//! (TODO(features) below), and [`toast`] uses the balloon meanwhile.
+//! The toast XML and the text limits are pure. A toast needs the Start
+//! menu shortcut with [`AUMID`] (the MSI makes it); without it, or when
+//! WinRT refuses, [`toast`] falls back to the balloon.
 
 /// The app's AppUserModelID; the MSI's Start shortcut carries the same
 /// System.AppUserModel.ID, which toasts need.
@@ -77,9 +76,6 @@ mod win {
         crate::shell::tray::balloon(&t, &b)
     }
 
-    // TODO(features): enable "UI_Notifications" and "Data_Xml_Dom" in
-    // windows-app/Cargo.toml, then change `cfg(any())` to `cfg(all())` here
-    // and remove the fallback below it.
     #[cfg(windows)]
     fn winrt_toast(title: &str, body: &str) -> Result<(), String> {
         use windows::Data::Xml::Dom::XmlDocument;

@@ -238,8 +238,6 @@ mod win {
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
 
     /// The microphone switch from the ConsentStore.
-    // TODO(P0): needs the `Win32_System_Registry` feature on windows-app;
-    // then drop the `cfg` attributes and the fallback below.
     #[cfg(windows)]
     fn mic_access() -> MicAccess {
         use windows::Win32::System::Registry::{
@@ -348,18 +346,23 @@ mod win {
         });
     }
 
+    /// Whether Windows lets Freefall capture without the yellow border,
+    /// read with AppCapability.CheckAccess (no prompt). None: this Windows
+    /// cannot turn the border off (or will not say), which never blocks
+    /// onboarding.
     fn borderless_capture() -> Option<bool> {
-        // TODO(P0): GraphicsCaptureAccess.RequestAccessAsync(Borderless)
-        // needs the `Graphics_Capture` and `Security_Authorization_AppCapabilityAccess`
-        // features on windows-app; until then the border is reported as
-        // fixed (None), which never blocks onboarding.
-        None
+        use windows::Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus};
+        use windows::core::HSTRING;
+        let cap = AppCapability::Create(&HSTRING::from("graphicsCaptureWithoutBorder")).ok()?;
+        match cap.CheckAccess().ok()? {
+            AppCapabilityAccessStatus::Allowed => Some(true),
+            AppCapabilityAccessStatus::UserPromptRequired | AppCapabilityAccessStatus::DeniedByUser => Some(false),
+            _ => None,
+        }
     }
 
     /// The window in front runs as administrator (its token is elevated,
     /// or this user cannot even query its process).
-    // TODO(P0): needs `Win32_Security` and `Win32_System_Threading` on
-    // windows-app; then drop the `cfg` attributes and the fallback below.
     #[cfg(windows)]
     fn elevated_foreground() -> bool {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};

@@ -57,8 +57,16 @@ pub fn speed_tier(s: &AppSettings) -> &'static str {
 pub fn overlay_style(s: &AppSettings) -> Value {
     let mut m = Map::new();
     if let Some(Value::Object(style)) = s.extra.get(settings_panes::STYLE_KEY) {
+        // Only what the brain accepts (session.py overlay_style): a value it
+        // refuses would refuse the whole session.
         for k in ["text", "background", "size"] {
-            if let Some(v) = style.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+            let ok = |v: &&str| {
+                !v.is_empty()
+                    && v.chars().count() <= 32
+                    && !v.chars().any(char::is_control)
+                    && (k != "size" || ["small", "normal", "large"].contains(v))
+            };
+            if let Some(v) = style.get(k).and_then(Value::as_str).filter(ok) {
                 m.insert(k.into(), json!(v));
             }
         }
@@ -480,6 +488,17 @@ mod tests {
         assert_eq!(spec.speed.as_deref(), Some("default"));
         assert_eq!(spec.overlay_style, Some(json!({"pointer_speed": "normal"})));
         assert!(!spec.features.draw && !spec.features.style && spec.features.voice_out);
+    }
+
+    #[test]
+    fn the_overlay_style_sent_is_only_what_the_brain_accepts() {
+        let mut s = settings();
+        s.extra.insert(
+            settings_panes::STYLE_KEY.into(),
+            json!({"text": "x".repeat(40), "background": "navy", "size": "huge", "font": "serif"}),
+        );
+        s.cursor_speed = "2.5".into();
+        assert_eq!(overlay_style(&s), json!({"background": "navy", "pointer_speed": "normal"}));
     }
 
     #[test]

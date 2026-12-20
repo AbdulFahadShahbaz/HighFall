@@ -5,15 +5,7 @@
 //! is the Windows half of the Mac's code-signature check (team id there).
 //! Anything short of a match refuses the update.
 //!
-//! The Win32 half needs the `windows` features `Win32_Security_WinTrust` and
-//! `Win32_Security_Cryptography`, which windows-app/Cargo.toml does not
-//! enable yet. TODO(P0): enable them, then turn every `cfg(any())` in this
-//! file into `cfg(windows)` and every `cfg(not(any()))` into
-//! `cfg(not(windows))`. Until then `verify_msi` refuses every installer (the
-//! safe side). The code below was compiled and clippy-clean with those
-//! features enabled (plus `Win32_Security_Cryptography_Catalog` and
-//! `Win32_Security_Cryptography_Sip`, which the WTHelper functions need),
-//! and refused a junk file with 0x800B0003.
+//! Off Windows `verify_msi` refuses every installer (the safe side).
 
 use std::path::Path;
 

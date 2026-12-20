@@ -106,8 +106,9 @@ pub const SCAN_WINDOWS: usize = 12;
 
 // --- Frame gate and cadence -----------------------------------------------
 
-/// A frame goes out at least this often even when nothing changed.
-pub const HEARTBEAT_MS: u64 = 5000;
+/// A frame goes out at least this often even when nothing changed (the
+/// session worker's capture and the self-test use the same gate).
+pub const HEARTBEAT_MS: u64 = 3000;
 
 /// The gate the app's capture uses (256x160 luma, threshold 6, heartbeat).
 pub fn frame_gate() -> FrameGate {

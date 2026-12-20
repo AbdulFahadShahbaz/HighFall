@@ -5,13 +5,8 @@
 //!
 //! P0's `--shot` path shows the page (P4) and then calls [`shot`]. The
 //! window is drawn with PrintWindow(PW_RENDERFULLCONTENT), which also works
-//! for a window behind others. PrintWindow needs the `windows` feature
-//! `Win32_Storage_Xps`, which windows-app/Cargo.toml does not enable yet:
-//! TODO(P0): enable it, then turn `cfg(any())` below into `cfg(windows)`
-//! and `cfg(not(any()))` into `cfg(not(windows))`. Until then the window is
-//! copied from its own device context with BitBlt, which is right for a
-//! window in front (the `--shot` path brings it there). The PNG is encoded
-//! with WIC.
+//! for a window behind others; BitBlt from the window's own device
+//! context is the fallback. The PNG is encoded with WIC.
 
 use std::path::{Path, PathBuf};
 

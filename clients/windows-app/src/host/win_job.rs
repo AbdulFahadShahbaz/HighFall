@@ -2,13 +2,9 @@
 //! KILL_ON_JOB_CLOSE, so they die with the app even after a crash, and a
 //! cancelled command takes its children with it.
 //!
-//! TODO(P0): the `windows` feature `Win32_System_JobObjects` is not enabled
-//! for freefall-app yet. The real implementation below is written against
-//! windows 0.62.2 and compiled out with `cfg(any())`; once the feature is
-//! added to windows-app/Cargo.toml, change both `cfg(any())` to
-//! `cfg(all())` and delete the stand-in. Until then [`Job::new`] fails and
-//! callers go on without a job: `FREEFALL_EXIT_WITH_APP` (stdin closes when
-//! the app exits, even on a crash) still stops the brain.
+//! Off Windows [`Job::new`] fails and callers go on without a job:
+//! `FREEFALL_EXIT_WITH_APP` (stdin closes when the app exits, even on a
+//! crash) still stops the brain.
 
 #[cfg(windows)]
 mod real {
@@ -85,13 +81,13 @@ pub struct Job;
 #[cfg(not(windows))]
 impl Job {
     pub fn new() -> Result<Job, String> {
-        Err("job objects are not built in (windows feature Win32_System_JobObjects)".into())
+        Err("job objects are Windows only".into())
     }
     pub fn for_child(_child: &std::process::Child) -> Result<Job, String> {
         Job::new()
     }
     pub fn assign(&self, _child: &std::process::Child) -> Result<(), String> {
-        Err("job objects are not built in".into())
+        Err("job objects are Windows only".into())
     }
     pub fn terminate(&self) {}
 }

@@ -117,7 +117,7 @@ mod win {
     };
     use windows::core::{BOOL, PCWSTR};
 
-    // --- Functions declared here (their features are not enabled) ------
+    // --- Functions declared here (comctl32 v6 entry points) ------
 
     #[repr(C)]
     struct InitCommonControlsExArgs {

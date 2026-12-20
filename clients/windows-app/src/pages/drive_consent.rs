@@ -85,8 +85,8 @@ pub fn select_drive(s: &AppSettings, ask: &mut dyn FnMut() -> bool) -> (AppSetti
 #[cfg(windows)]
 pub fn ask_drive_consent(parent: Option<windows::Win32::Foundation::HWND>, target: Option<&str>) -> bool {
     let d = dialog(target);
-    // TODO(P0): needs the `Win32_UI_Controls` feature on windows-app for
-    // TaskDialogIndirect (custom "Allow Drive" button, Cancel default).
+    // TaskDialogIndirect: a custom "Allow Drive" button, Cancel the default;
+    // the message box below only when the task dialog cannot be shown.
     #[cfg(windows)]
     {
         if let Some(answer) = task_dialog(parent, &d) {

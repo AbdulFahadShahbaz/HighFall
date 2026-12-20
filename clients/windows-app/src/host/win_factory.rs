@@ -15,7 +15,6 @@ use freefall_client_core::Client;
 use freefall_client_core::backend::{Backends, Capture, Clipboard, Opener, Overlay};
 use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::transport::WsTransport;
-use freefall_windows::frame_gate::FrameGate;
 use freefall_windows::win::capture::{FrameFilter, WinCapture};
 use freefall_windows::win::monitor::{KeyEdge, Monitor};
 use freefall_windows::win::{self, ax::WinAx, input::WinInput, probe::WinProbe};
@@ -36,10 +35,8 @@ pub type FilterMaker = Box<dyn Fn() -> FrameFilter + Send>;
 /// send on a channel.
 pub type KeyObserver = Box<dyn Fn(KeyEdge) + Send>;
 
-/// The frame gate's luma threshold (F28).
-pub const GATE_THRESHOLD: u8 = 6;
-/// A frame goes out at least this often even when nothing changed.
-pub const HEARTBEAT_MS: u64 = 3000;
+/// The frame gate's heartbeat: one value for the app (system::seams).
+pub use crate::system::seams::HEARTBEAT_MS;
 /// How long the WebSocket connect may take.
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 
@@ -96,7 +93,7 @@ impl SessionFactory for WinFactory {
         if let Some(make) = &self.filter {
             capture.set_filter(make());
         }
-        capture.set_gate(FrameGate::new(GATE_THRESHOLD, HEARTBEAT_MS));
+        capture.set_gate(crate::system::seams::frame_gate());
         let scope = match (&spec.capture, target) {
             (CaptureChoice::App { exe }, Some(binding)) => {
                 let display = app_display(binding, &capture.displays(), &capture.windows())

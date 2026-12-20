@@ -4,11 +4,7 @@
 //! system's proxy settings. Redirects are never followed (a key must not
 //! follow one to another host), cookies are off, and the body is capped.
 //!
-//! Needs the `Win32_Networking_WinHttp` feature of the `windows` crate,
-//! which windows-app/Cargo.toml does not enable yet: this file is compiled
-//! out until P0 adds the feature and replaces `all(windows, any())` with
-//! `windows` below.
-// TODO(P0): enable Win32_Networking_WinHttp, then `all(windows, any())` -> `windows`.
+//! Windows only.
 #![cfg(windows)]
 
 use std::ffi::c_void;

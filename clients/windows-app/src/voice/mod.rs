@@ -12,17 +12,8 @@
 //!
 //! Windows parts (WASAPI capture and render, IMMDeviceEnumerator, the
 //! consent-store registry, WinRT SpeechSynthesizer, SAPI dictation,
-//! WinHTTP) sit in `win` submodules marked `VOICE-WIN-GATE`. They are gated
-//! `cfg(any())` until windows-app/Cargo.toml enables these `windows`
-//! features: Win32_Media_Audio, Win32_Media_Speech,
-//! Win32_Devices_FunctionDiscovery, Win32_UI_Shell_PropertiesSystem,
-//! Win32_System_Com_StructuredStorage, Win32_System_Variant,
-//! Win32_System_Com, Win32_System_Threading, Win32_Security,
-//! Win32_System_Registry, Win32_UI_Shell, Win32_Networking_WinHttp,
-//! Media_SpeechSynthesis, Media_Core, Storage_Streams,
-//! Foundation_Collections. Then replace `any()` with `windows` on every
-//! line carrying the VOICE-WIN-GATE marker (`not(any())` becomes
-//! `not(windows)`).
+//! WinHTTP) sit in `win` submodules marked `VOICE-WIN-GATE`, behind
+//! `cfg(windows)`.
 
 pub mod devices;
 pub mod kept_audio;

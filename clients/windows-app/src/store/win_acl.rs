@@ -1,12 +1,8 @@
 //! Owner-only access for files that hold the user's own words (memory.json,
 //! the Mac's 0600): a protected DACL with one entry, the current user's SID.
 //!
-//! Windows needs the `Win32_Security_Authorization` feature of the
-//! `windows` crate, which windows-app/Cargo.toml does not enable yet: that
-//! code is compiled out (`cfg(all(windows, any()))`) until P0 adds the
-//! feature and replaces `all(windows, any())` with `windows` in this file. Until then the
-//! file keeps the ACL it inherits from `%USERPROFILE%` (the user, SYSTEM
-//! and Administrators), and [`OWNER_ONLY`] says so.
+//! On Windows a protected DACL; on Unix mode 0600. Elsewhere the file keeps
+//! the access it inherits, and [`OWNER_ONLY`] says so.
 
 use std::path::Path;
 
@@ -31,8 +27,6 @@ mod imp {
     }
 }
 
-// TODO(P0): enable `Win32_Security_Authorization` in windows-app/Cargo.toml,
-// then replace `all(windows, any())` with `windows` in this file.
 #[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;

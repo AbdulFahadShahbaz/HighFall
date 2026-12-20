@@ -3,11 +3,7 @@
 //! (CRED_PERSIST_LOCAL_MACHINE, DPAPI-protected, not roaming). The user can
 //! see and remove them in Control Panel > Credential Manager.
 //!
-//! Needs the `Win32_Security_Credentials` feature of the `windows` crate,
-//! which windows-app/Cargo.toml does not enable yet: this file is compiled
-//! out until P0 adds the feature and replaces `all(windows, any())` with
-//! `windows` below.
-// TODO(P0): enable Win32_Security_Credentials, then `all(windows, any())` -> `windows`.
+//! Windows only.
 #![cfg(windows)]
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};

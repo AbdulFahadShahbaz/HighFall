@@ -29,10 +29,7 @@ pub use win_trust::verify_msi;
 /// F37: a crash report never carries the process heap (where microphone,
 /// speech and frame buffers live). Call once at start-up.
 ///
-/// WerSetFlags needs the `windows` feature `Win32_System_ErrorReporting`,
-/// not enabled in windows-app/Cargo.toml yet. TODO(P0): enable it and turn
-/// `cfg(any())` below into `cfg(windows)` (and `cfg(not(any()))` into
-/// `cfg(not(windows))`). Until then this does nothing and says so.
+/// Off Windows this does nothing and says so.
 pub fn minimal_dumps() -> Result<(), String> {
     #[cfg(windows)]
     {
