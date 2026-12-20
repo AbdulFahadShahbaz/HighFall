@@ -1,0 +1,202 @@
+//! Per-app notes (F17, UI-16): instructions the model follows in one app
+//! only. The brain keeps them (src/freefall/app_notes.py); Settings > Privacy
+//! lists, adds and removes them by running its `notes --json` command
+//! through the brain's own Python (P1 `brain_cli`). Port of
+//! FreefallCore/AppNotes.swift.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+/// The brain's limits (app_notes.py).
+pub const MAX_APPS: usize = 10;
+pub const MAX_NOTES_PER_APP: usize = 5;
+pub const MAX_CHARS: usize = 200;
+pub const MAX_APP_NAME: usize = 256;
+
+/// What to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NotesOp {
+    List,
+    Add { app: String, text: String },
+    Remove { app: String },
+    Clear,
+}
+
+/// The `freefall.cli` arguments (after `python -m freefall.cli`). `--`
+/// ends the options, so an app name or note that starts with "-" is still
+/// read as the app or the note.
+pub fn notes_args(op: NotesOp) -> Vec<String> {
+    let mut v: Vec<String> = vec!["notes".into(), "--json".into()];
+    match op {
+        NotesOp::List => v.push("list".into()),
+        NotesOp::Add { app, text } => v.extend(["add".into(), "--".into(), app, text]),
+        NotesOp::Remove { app } => v.extend(["remove".into(), "--".into(), app]),
+        NotesOp::Clear => v.push("clear".into()),
+    }
+    v
+}
+
+/// The full Python arguments: `-m freefall.cli` plus [`notes_args`].
+pub fn python_args(op: NotesOp) -> Vec<String> {
+    let mut v = vec!["-m".to_string(), "freefall.cli".to_string()];
+    v.extend(notes_args(op));
+    v
+}
+
+/// A note as typed: one line, trimmed, 1 to 200 characters.
+pub fn check_note(app: &str, text: &str) -> Result<(String, String), String> {
+    let a = app.trim();
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if a.is_empty() {
+        return Err("Pick an app first.".into());
+    }
+    if a.chars().count() > MAX_APP_NAME {
+        return Err("That app name is too long.".into());
+    }
+    if t.is_empty() {
+        return Err("Write the note first.".into());
+    }
+    if t.chars().count() > MAX_CHARS {
+        return Err(format!("A note can be at most {MAX_CHARS} characters."));
+    }
+    Ok((a.to_string(), t))
+}
+
+/// What `notes --json` prints.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct NotesAnswer {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The app name the notes are stored under.
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub apps: BTreeMap<String, Vec<String>>,
+    /// Notes are sent at all (`app_notes` in the brain's config).
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl NotesAnswer {
+    /// App names in the order Settings shows them (case-insensitive).
+    pub fn app_names(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.apps.keys().map(String::as_str).collect();
+        v.sort_by_key(|a| a.to_lowercase());
+        v
+    }
+}
+
+/// The last JSON line of the tool's output (a warning printed before it
+/// is skipped).
+pub fn parse_answer(out: &str) -> Result<NotesAnswer, String> {
+    let line = out
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with('{'))
+        .ok_or("the brain's notes command printed no answer")?;
+    serde_json::from_str(line).map_err(|e| format!("the brain's notes answer could not be read: {e}"))
+}
+
+/// Every (app, note) pair, apps in Settings order. Err: the output could
+/// not be read, or the brain refused (its own words).
+pub fn parse_notes(json: &str) -> Result<Vec<(String, String)>, String> {
+    let a = parse_answer(json)?;
+    if !a.ok {
+        return Err(a.error.unwrap_or_else(|| "the notes could not be changed".into()));
+    }
+    Ok(a.app_names()
+        .into_iter()
+        .flat_map(|app| a.apps[app].iter().map(move |n| (app.to_string(), n.clone())))
+        .collect())
+}
+
+/// The apps Settings offers: names as the client reports the front app
+/// (the brain matches by that name), each once, ours left out, sorted.
+pub fn choices(running: &[String], own: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out: Vec<String> = running
+        .iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(own) && seen.insert(n.to_lowercase()))
+        .collect();
+    out.sort_by_key(|a| a.to_lowercase());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments() {
+        assert_eq!(notes_args(NotesOp::List), vec!["notes", "--json", "list"]);
+        assert_eq!(
+            notes_args(NotesOp::Add {
+                app: "-Mail".into(),
+                text: "Sign with Sam".into()
+            }),
+            vec!["notes", "--json", "add", "--", "-Mail", "Sign with Sam"]
+        );
+        assert_eq!(
+            notes_args(NotesOp::Remove { app: "Mail".into() }),
+            vec!["notes", "--json", "remove", "--", "Mail"]
+        );
+        assert_eq!(notes_args(NotesOp::Clear), vec!["notes", "--json", "clear"]);
+        assert_eq!(python_args(NotesOp::List)[..3], ["-m", "freefall.cli", "notes"]);
+    }
+
+    #[test]
+    fn note_limits() {
+        assert_eq!(
+            check_note(" Mail ", "  sign\nwith  Sam "),
+            Ok(("Mail".into(), "sign with Sam".into()))
+        );
+        assert!(check_note("", "x").is_err());
+        assert!(check_note("Mail", " ").is_err());
+        assert!(check_note("Mail", &"é".repeat(200)).is_ok());
+        assert!(check_note("Mail", &"é".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn parsing_the_answer() {
+        let out = "warning: something\n{\"ok\": true, \"error\": null, \"app\": \"Mail\", \
+                   \"apps\": {\"zed\": [\"z1\"], \"Mail\": [\"m1\", \"m2\"]}, \"enabled\": false}\n";
+        let a = parse_answer(out).unwrap();
+        assert!(a.ok && !a.enabled);
+        assert_eq!(a.app.as_deref(), Some("Mail"));
+        assert_eq!(a.app_names(), vec!["Mail", "zed"]);
+        assert_eq!(
+            parse_notes(out).unwrap(),
+            vec![
+                ("Mail".to_string(), "m1".to_string()),
+                ("Mail".to_string(), "m2".to_string()),
+                ("zed".to_string(), "z1".to_string())
+            ]
+        );
+        let refused = r#"{"ok": false, "error": "no notes for Paint", "app": null, "apps": {}, "enabled": true}"#;
+        assert_eq!(parse_notes(refused), Err("no notes for Paint".into()));
+        assert!(parse_answer("Traceback ...").is_err());
+        assert!(parse_answer("{not json").is_err());
+        // ASCII escapes from json.dumps(ensure_ascii=True).
+        let esc = r#"{"ok":true,"apps":{"Caf\u00e9":["th\u00e9"]},"enabled":true}"#;
+        assert_eq!(parse_notes(esc).unwrap(), vec![("Café".to_string(), "thé".to_string())]);
+    }
+
+    #[test]
+    fn app_choices() {
+        let r: Vec<String> = ["Notepad", " notepad ", "", "Freefall", "Excel"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            choices(&r, "freefall"),
+            vec!["Excel".to_string(), "Notepad".to_string()]
+        );
+    }
+}
