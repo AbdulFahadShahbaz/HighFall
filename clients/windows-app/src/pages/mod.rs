@@ -35,11 +35,13 @@ pub use disclosure::ask_disclosure;
 #[cfg(windows)]
 pub use drive_consent::ask_drive_consent;
 #[cfg(windows)]
-pub use history_window::open_history;
+pub use history_window::{open_history, refresh_history};
 #[cfg(windows)]
 pub use onboarding_window::open_onboarding;
 #[cfg(windows)]
 pub use settings_window::open_settings;
+#[cfg(windows)]
+pub use win::page_message;
 
 use crate::contracts::{AppSettings, ConnStatus, HostCommand, SettingsChange};
 use settings_panes::OptionList;
@@ -190,6 +192,8 @@ pub(crate) mod win {
     const CBS_DROPDOWNLIST: u32 = 0x3;
 
     thread_local! {
+        /// Open page windows, for [`page_message`].
+        static OPEN_PAGES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
         static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static FONTS: RefCell<HashMap<(u32, bool), isize>> = RefCell::new(HashMap::new());
     }
@@ -314,6 +318,7 @@ pub(crate) mod win {
                 }
                 WM_NCDESTROY => {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    OPEN_PAGES.with(|o| o.borrow_mut().retain(|h| *h != hwnd.0 as isize));
                     freefall_windows::own_windows::unregister(hwnd.0 as isize);
                     let boxed = Box::from_raw(slot as *mut Slot);
                     if let Ok(mut p) = boxed.try_borrow_mut() {
@@ -626,6 +631,7 @@ pub(crate) mod win {
         let affinity = if see_freefall { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
         freefall_windows::own_windows::register(hwnd.0 as isize, false);
+        OPEN_PAGES.with(|o| o.borrow_mut().push(hwnd.0 as isize));
         let d = dpi(hwnd);
         let form = Form {
             scale: d as f32 / 96.0,
@@ -698,6 +704,23 @@ pub(crate) mod win {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
         Ok(())
+    }
+
+    /// Keyboard navigation for the page windows that are not modal
+    /// (Settings, History, onboarding): the app's message loop calls this
+    /// for every message and skips Translate/Dispatch when it returns true.
+    /// Tab moves between controls, Enter presses the default button, Esc
+    /// closes.
+    pub fn page_message(msg: &MSG) -> bool {
+        let pages = OPEN_PAGES.with(|o| o.borrow().clone());
+        for raw in pages {
+            let page = HWND(raw as *mut _);
+            let ours = msg.hwnd == page || unsafe { IsChild(page, msg.hwnd) }.as_bool();
+            if ours && unsafe { IsDialogMessageW(page, msg) }.as_bool() {
+                return true;
+            }
+        }
+        false
     }
 
     /// GDI drawing in DIPs.

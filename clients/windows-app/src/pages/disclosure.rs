@@ -140,8 +140,15 @@ pub fn view(
         } else {
             "Use Private mode instead"
         },
-        accept_enabled: !private || !private_app.trim().is_empty(),
+        accept_enabled: may_accept(capture_mode, private_app),
     }
+}
+
+/// "I understand" is allowed: the whole screen, or Private mode with an
+/// app picked. Checked again when the answer comes in, not only by the
+/// button's state (Enter can press a disabled default button).
+pub fn may_accept(capture_mode: &str, private_app: &str) -> bool {
+    capture_mode != "app" || !private_app.trim().is_empty()
 }
 
 /// The settings after the scope switch.
@@ -203,11 +210,13 @@ mod win {
     struct DisclosurePage {
         answer: Rc<Cell<DisclosureAnswer>>,
         switch_to: DisclosureAnswer,
+        accept_enabled: bool,
     }
 
     impl Page for DisclosurePage {
         fn command(&mut self, hwnd: HWND, id: u16, _code: u16) {
             let a = match id {
+                ID_ACCEPT if !self.accept_enabled => return,
                 ID_ACCEPT => DisclosureAnswer::Understand,
                 ID_SWITCH => self.switch_to,
                 ID_CANCEL => DisclosureAnswer::Cancel,
@@ -222,6 +231,7 @@ mod win {
         let answer = Rc::new(Cell::new(DisclosureAnswer::Cancel));
         let page = DisclosurePage {
             answer: answer.clone(),
+            accept_enabled: v.accept_enabled,
             switch_to: if v.switch.starts_with("Use Private") {
                 DisclosureAnswer::UsePrivate
             } else {
@@ -371,5 +381,8 @@ mod tests {
             "screen"
         );
         assert_eq!(switch_scope(&s, DisclosureAnswer::Cancel), s);
+        assert!(may_accept("screen", ""));
+        assert!(!may_accept("app", "  "));
+        assert!(may_accept("app", "notepad.exe"));
     }
 }

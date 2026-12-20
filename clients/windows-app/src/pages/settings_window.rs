@@ -382,6 +382,10 @@ impl Settings {
 
 impl Page for Settings {
     fn command(&mut self, hwnd: HWND, id: u16, code: u16) {
+        if id == 2 {
+            w::close(hwnd); // Esc (IDCANCEL)
+            return;
+        }
         if id == ID_PANES && code == LBN_SELCHANGE {
             if let Some(i) = w::list_selected(w::item(hwnd, ID_PANES)) {
                 self.status(hwnd, "");

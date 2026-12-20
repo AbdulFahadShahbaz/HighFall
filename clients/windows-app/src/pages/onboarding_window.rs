@@ -140,7 +140,7 @@ impl Onboarding {
         let enabled = match step {
             Step::Share => {
                 let s = self.host.settings();
-                s.capture_mode != "app" || !s.private_app.trim().is_empty()
+                disclosure::may_accept(&s.capture_mode, &s.private_app)
             }
             Step::Practice => self.flow.can_finish(&g),
             _ => true,
@@ -521,6 +521,13 @@ impl Page for Onboarding {
         match id {
             ID_NEXT => {
                 let g = self.gates();
+                if self.flow.step() == Step::Share {
+                    let s = self.host.settings();
+                    if !disclosure::may_accept(&s.capture_mode, &s.private_app) {
+                        self.status(hwnd, "Pick the app to share first.");
+                        return;
+                    }
+                }
                 if self.flow.step() == Step::Share && !g.consent_covered {
                     // "I understand": the consent covers who is named now.
                     let (recipients, _) = self.host.recipients();

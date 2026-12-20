@@ -237,38 +237,42 @@ mod win {
     const CONSENT: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
 
+    /// The microphone switch from the ConsentStore.
+    // TODO(P0): needs the `Win32_System_Registry` feature on windows-app;
+    // then drop the `cfg` attributes and the fallback below.
+    #[cfg(any())]
     fn mic_access() -> MicAccess {
-        // TODO(P0): needs the `Win32_System_Registry` feature on
-        // windows-app. Until then the switch is not read (Unknown).
-        #[cfg(any())]
-        {
-            use windows::Win32::System::Registry::{
-                HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+        };
+        use windows::core::HSTRING;
+        fn read(root: HKEY, path: &str) -> Option<String> {
+            let mut buf = [0u16; 32];
+            let mut len = (buf.len() * 2) as u32;
+            let r = unsafe {
+                RegGetValueW(
+                    root,
+                    &HSTRING::from(path),
+                    &HSTRING::from("Value"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut len as *mut u32),
+                )
             };
-            use windows::core::HSTRING;
-            fn read(root: HKEY, path: &str) -> Option<String> {
-                let mut buf = [0u16; 32];
-                let mut len = (buf.len() * 2) as u32;
-                let r = unsafe {
-                    RegGetValueW(
-                        root,
-                        &HSTRING::from(path),
-                        &HSTRING::from("Value"),
-                        RRF_RT_REG_SZ,
-                        None,
-                        Some(buf.as_mut_ptr().cast()),
-                        Some(&mut len),
-                    )
-                };
-                r.is_ok()
-                    .then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
-            }
-            return mic_from_consent(
-                read(HKEY_LOCAL_MACHINE, CONSENT).as_deref(),
-                read(HKEY_CURRENT_USER, CONSENT).as_deref(),
-                read(HKEY_CURRENT_USER, &format!("{CONSENT}\\NonPackaged")).as_deref(),
-            );
+            r.is_ok()
+                .then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
         }
+        mic_from_consent(
+            read(HKEY_LOCAL_MACHINE, CONSENT).as_deref(),
+            read(HKEY_CURRENT_USER, CONSENT).as_deref(),
+            read(HKEY_CURRENT_USER, &format!("{CONSENT}\\NonPackaged")).as_deref(),
+        )
+    }
+
+    /// Without the registry projection the switch is not read.
+    #[cfg(not(any()))]
+    fn mic_access() -> MicAccess {
         let _ = CONSENT;
         MicAccess::Unknown
     }
@@ -352,22 +356,23 @@ mod win {
         None
     }
 
+    /// The window in front runs as administrator (its token is elevated,
+    /// or this user cannot even query its process).
+    // TODO(P0): needs `Win32_Security` and `Win32_System_Threading` on
+    // windows-app; then drop the `cfg` attributes and the fallback below.
+    #[cfg(any())]
     fn elevated_foreground() -> bool {
-        // TODO(P0): needs `Win32_Security` and `Win32_System_Threading` on
-        // windows-app (OpenProcess, OpenProcessToken, GetTokenInformation).
-        #[cfg(any())]
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+        use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         unsafe {
-            use windows::Win32::Foundation::{CloseHandle, HANDLE};
-            use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-            use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
-            use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
             let mut pid = 0u32;
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-            if pid == 0 {
+            if pid == 0 || pid == std::process::id() {
                 return false;
             }
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                // A process this user cannot even query runs above us.
                 return true;
             };
             let mut token = HANDLE::default();
@@ -389,8 +394,13 @@ mod win {
                 let _ = CloseHandle(token);
             }
             let _ = CloseHandle(process);
-            return elevated;
+            elevated
         }
+    }
+
+    /// Without the token projection nothing is known: not elevated.
+    #[cfg(not(any()))]
+    fn elevated_foreground() -> bool {
         false
     }
 }

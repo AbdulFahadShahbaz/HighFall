@@ -331,6 +331,13 @@ pub struct HistoryCallbacks {
     pub see_freefall: bool,
 }
 
+/// Reloads the History window if it is open (P0 calls it on task.updated
+/// and clock.report).
+#[cfg(windows)]
+pub fn refresh_history() {
+    win::refresh()
+}
+
 /// Opens (or brings forward) the History window.
 #[cfg(windows)]
 pub fn open_history(parent: Option<windows::Win32::Foundation::HWND>, cb: HistoryCallbacks) -> Result<(), String> {
@@ -352,6 +359,7 @@ mod win {
     const ID_REPLAY: u16 = 22;
     const ID_COPY: u16 = 23;
     const ID_STATUS: u16 = 24;
+    const ID_REFRESH: u16 = 25;
     const EN_CHANGE: u16 = 0x0300;
     const LBN_SELCHANGE: u16 = 1;
     const LEFT: i32 = 250;
@@ -411,6 +419,8 @@ mod win {
     impl Page for History {
         fn command(&mut self, hwnd: HWND, id: u16, code: u16) {
             match (id, code) {
+                (2, _) => w::close(hwnd), // Esc (IDCANCEL)
+                (ID_REFRESH, _) => self.reload(hwnd),
                 (ID_SEARCH, EN_CHANGE) => {
                     self.query = w::get_text(w::item(hwnd, ID_SEARCH));
                     self.selection = None;
@@ -621,6 +631,13 @@ mod win {
         }
     }
 
+    /// Reloads an open History window (after a task update).
+    pub fn refresh() {
+        if let Some(h) = OPEN.with(|o| w::live(o.get())) {
+            w::with_page::<History>(h, |p| p.reload(h));
+        }
+    }
+
     pub fn open(parent: Option<HWND>, cb: HistoryCallbacks) -> Result<(), String> {
         if let Some(h) = OPEN.with(|o| w::live(o.get())) {
             w::bring_forward(h);
@@ -641,7 +658,8 @@ mod win {
             f.listbox(hwnd, 12, 44, LEFT - 24, 440, ID_LIST);
             f.button(hwnd, "Replay in Dry-run", LEFT + 16, 440, 150, 30, ID_REPLAY, false);
             f.button(hwnd, "Copy log", LEFT + 176, 440, 100, 30, ID_COPY, false);
-            f.label(hwnd, "", LEFT + 290, 446, 220, 20, ID_STATUS, false);
+            f.button(hwnd, "Refresh", LEFT + 286, 440, 90, 30, ID_REFRESH, false);
+            f.label(hwnd, "", LEFT + 386, 446, 140, 34, ID_STATUS, false);
         })?;
         OPEN.with(|o| o.set(hwnd.0 as isize));
         w::with_page::<History>(hwnd, |h| h.reload(hwnd));
