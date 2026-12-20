@@ -488,6 +488,7 @@ mod win {
     use super::*;
     use crate::shell::theme::{self, Palette, colorref};
     use crate::shell::ui_kit::{self, scale, type_scale, wide};
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -497,64 +498,144 @@ mod win {
         MONITORINFO, MonitorFromPoint, MonitorFromRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CBN_SELCHANGE, CS_DROPSHADOW, CallWindowProcW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID, DefWindowProcW,
-        DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
-        GetWindowLongPtrW, IDC_ARROW, IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MSG,
-        PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND,
-        WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY,
-        WM_PAINT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CB_SETCURSEL, CBN_SELCHANGE, CS_DROPSHADOW, CallWindowProcW, CreateWindowExW, DC_HASDEFID, DM_GETDEFID,
+        DefWindowProcW, DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetParent, GetWindowLongPtrW, IDC_ARROW, IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+        MSG, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
+        WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_ERASEBKGND,
+        WM_KEYDOWN, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
     const CLASS: &str = "Freefall.CommandBox";
     const TIMER_TICK: usize = 1;
     const TIMER_INSERT: usize = 2;
+    /// IDCANCEL, from IsDialogMessage on Esc.
+    const IDCANCEL: u16 = 2;
 
-    /// Window state, owned through GWLP_USERDATA.
+    /// Colours and their brushes: read by WM_ERASEBKGND and WM_CTLCOLOR*,
+    /// which Windows can send while the box is being updated.
+    #[derive(Clone, Copy)]
+    struct Look {
+        palette: Palette,
+        surface: HBRUSH,
+        sunken: HBRUSH,
+    }
+
+    impl Look {
+        fn new(palette: Palette) -> Self {
+            // SAFETY: plain GDI brushes, deleted in `free`.
+            unsafe {
+                Look {
+                    palette,
+                    surface: CreateSolidBrush(COLORREF(colorref(palette.surface))),
+                    sunken: CreateSolidBrush(COLORREF(colorref(palette.sunken))),
+                }
+            }
+        }
+
+        fn free(self) {
+            // SAFETY: brushes we created and no longer hand out.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.surface.0));
+                let _ = DeleteObject(HGDIOBJ(self.sunken.0));
+            }
+        }
+    }
+
+    struct Fonts {
+        body: HFONT,
+        small: HFONT,
+        bold: HFONT,
+    }
+
+    impl Fonts {
+        fn new(dpi: u32) -> Self {
+            Fonts {
+                body: ui_kit::font(type_scale::BODY, false, dpi),
+                small: ui_kit::font(type_scale::CALLOUT, false, dpi),
+                bold: ui_kit::font(type_scale::HEADLINE, true, dpi),
+            }
+        }
+
+        fn free(&self) {
+            for f in [self.body, self.small, self.bold] {
+                ui_kit::delete_font(f);
+            }
+        }
+
+        fn for_control(&self, id: u16) -> HFONT {
+            match id {
+                ids::STATUS | ids::ANSWER_HEAD | ids::NOW_HEAD | ids::RECENT_HEAD => self.bold,
+                ids::SENDING
+                | ids::TALK_HINT
+                | ids::SHORTCUT_NOTE
+                | ids::LIVE_DETAIL
+                | ids::MODE_NOTE
+                | ids::ANSWER_NOTE
+                | ids::NOW_STEPS
+                | ids::RECENT
+                | ids::PROBLEM
+                | ids::OFFER_NOTE => self.small,
+                _ => self.body,
+            }
+        }
+    }
+
+    /// What changes as the box is used. Borrowed only for short spans that
+    /// send no message to the box itself.
     struct State {
         owner: HWND,
-        controls: HashMap<u16, HWND>,
         view: CommandView,
         model: AppModel,
         recipients: Vec<String>,
         actions: Vec<CommandAction>,
-        palette: Palette,
-        brushes: [HBRUSH; 2], // surface, sunken
-        body: HFONT,
-        small: HFONT,
-        bold: HFONT,
+        fonts: Fonts,
         dpi: u32,
         anchor: Option<[i32; 4]>,
         previous: Option<HWND>,
         pending_insert: Option<String>,
         hidden_at: Option<u64>,
-        clock: fn() -> u64,
+    }
+
+    /// Owned by the window through GWLP_USERDATA; freed on WM_NCDESTROY.
+    /// Win32 calls back into the window procedure from inside many calls
+    /// (ShowWindow, SetWindowPos, SetWindowTextW), so the state is behind
+    /// cells and no mutable borrow is held across such a call.
+    struct Shared {
+        controls: RefCell<HashMap<u16, HWND>>,
+        look: Cell<Look>,
+        hiding: Cell<bool>,
+        state: RefCell<State>,
     }
 
     fn now_ms() -> u64 {
         freefall_windows::injected::now_ms()
     }
 
-    /// The command box window. One per app, created on first use, then
-    /// shown and hidden.
+    fn shared<'a>(hwnd: HWND) -> Option<&'a Shared> {
+        // SAFETY: GWLP_USERDATA holds the Box<Shared> pointer set in create
+        // and cleared on WM_NCDESTROY; only the UI thread uses it, through
+        // shared references.
+        unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared).as_ref() }
+    }
+
+    fn control(sh: &Shared, id: u16) -> HWND {
+        sh.controls.borrow().get(&id).copied().unwrap_or_default()
+    }
+
+    /// The command box window. One per app, created once, then shown and
+    /// hidden.
     pub struct CommandBox {
         hwnd: HWND,
     }
 
     fn rect4(r: &RECT) -> [i32; 4] {
         [r.left, r.top, r.right, r.bottom]
-    }
-
-    unsafe fn state<'a>(hwnd: HWND) -> Option<&'a mut State> {
-        // SAFETY: GWLP_USERDATA holds the Box<State> pointer set in create,
-        // cleared on WM_NCDESTROY; the UI thread is the only user.
-        unsafe {
-            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
-            p.as_mut()
-        }
     }
 
     fn register_class() {
@@ -584,10 +665,10 @@ mod win {
             let name = wide(CLASS);
             let title = wide("Freefall");
             // SAFETY: a popup of our class; capture exclusion is set before
-            // it is ever shown; the state box lives until WM_NCDESTROY.
-            unsafe {
+            // it is ever shown.
+            let hwnd = unsafe {
                 let inst = GetModuleHandleW(None).ok().map(|m| m.into());
-                let hwnd = CreateWindowExW(
+                CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                     PCWSTR(name.as_ptr()),
                     PCWSTR(title.as_ptr()),
@@ -601,39 +682,39 @@ mod win {
                     inst,
                     None,
                 )
-                .map_err(|e| e.to_string())?;
-                let _ = ui_kit::exclude_from_capture(hwnd, see_freefall);
-                ui_kit::round_corners(hwnd);
-                let dpi = ui_kit::dpi(hwnd);
-                let palette = theme::current_palette();
-                ui_kit::apply_dark(hwnd, palette.dark);
-                let st = Box::new(State {
+                .map_err(|e| e.to_string())?
+            };
+            let _ = ui_kit::exclude_from_capture(hwnd, see_freefall);
+            ui_kit::round_corners(hwnd);
+            let dpi = ui_kit::dpi(hwnd);
+            let palette = theme::current_palette();
+            ui_kit::apply_dark(hwnd, palette.dark);
+            let sh = Box::new(Shared {
+                controls: RefCell::new(HashMap::new()),
+                look: Cell::new(Look::new(palette)),
+                hiding: Cell::new(false),
+                state: RefCell::new(State {
                     owner,
-                    controls: HashMap::new(),
                     view: CommandView::build(&AppModel::default(), &[], 0),
                     model: AppModel::default(),
                     recipients: Vec::new(),
                     actions: Vec::new(),
-                    palette,
-                    brushes: [
-                        CreateSolidBrush(COLORREF(colorref(palette.surface))),
-                        CreateSolidBrush(COLORREF(colorref(palette.sunken))),
-                    ],
-                    body: ui_kit::font(type_scale::BODY, false, dpi),
-                    small: ui_kit::font(type_scale::CALLOUT, false, dpi),
-                    bold: ui_kit::font(type_scale::HEADLINE, true, dpi),
+                    fonts: Fonts::new(dpi),
                     dpi,
                     anchor: None,
                     previous: None,
                     pending_insert: None,
                     hidden_at: None,
-                    clock: now_ms,
-                });
-                let raw = Box::into_raw(st);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-                build_controls(hwnd, &mut *raw);
-                Ok(CommandBox { hwnd })
+                }),
+            });
+            // SAFETY: hands the box to the window; WM_NCDESTROY takes it back.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(sh) as isize);
             }
+            if let Some(sh) = shared(hwnd) {
+                build_controls(hwnd, sh);
+            }
+            Ok(CommandBox { hwnd })
         }
 
         pub fn hwnd(&self) -> HWND {
@@ -647,90 +728,80 @@ mod win {
 
         /// Tray click: open anchored to `anchor` (the icon's rect), or close.
         pub fn toggle(&mut self, model: &AppModel, anchor: Option<RECT>) {
-            // SAFETY: our state, UI thread.
-            let Some(st) = (unsafe { state(self.hwnd) }) else {
+            let Some(sh) = shared(self.hwnd) else {
                 return;
             };
-            let now = (st.clock)();
-            if !opens_on_toggle(self.is_visible(), st.hidden_at, now) {
-                self.hide();
+            let hidden_at = sh.state.borrow().hidden_at;
+            if !opens_on_toggle(self.is_visible(), hidden_at, now_ms()) {
+                hide_box(self.hwnd, sh);
                 return;
             }
-            st.anchor = anchor.as_ref().map(rect4);
-            self.show(model);
+            self.open(model, anchor);
         }
 
-        /// Opens the box (shortcut, second launch, toast click).
+        /// Opens the box (tray click, shortcut, second launch).
         pub fn open(&mut self, model: &AppModel, anchor: Option<RECT>) {
-            // SAFETY: our state, UI thread.
-            if let Some(st) = unsafe { state(self.hwnd) } {
+            let Some(sh) = shared(self.hwnd) else {
+                return;
+            };
+            // SAFETY: a query.
+            let fg = unsafe { GetForegroundWindow() };
+            {
+                let mut st = sh.state.borrow_mut();
                 st.anchor = anchor.as_ref().map(rect4);
-            }
-            self.show(model);
-        }
-
-        fn show(&mut self, model: &AppModel) {
-            // SAFETY: our window and state, UI thread.
-            unsafe {
-                let fg = GetForegroundWindow();
-                if let Some(st) = state(self.hwnd) {
-                    if fg != self.hwnd && !fg.is_invalid() && fg != st.owner {
-                        st.previous = Some(fg);
-                    }
-                    st.hidden_at = None;
+                if fg != self.hwnd && !fg.is_invalid() && fg != st.owner {
+                    st.previous = Some(fg);
                 }
-                self.refresh(model);
+                st.hidden_at = None;
+                st.model = model.clone();
+            }
+            apply_view(self.hwnd, sh);
+            let ask = control(sh, ids::ASK);
+            // SAFETY: calls on our own windows.
+            unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(self.hwnd);
-                if let Some(st) = state(self.hwnd)
-                    && let Some(ask) = st.controls.get(&ids::ASK)
-                {
-                    let _ = SetFocus(Some(*ask));
-                }
+                let _ = SetFocus(Some(ask));
                 SetTimer(Some(self.hwnd), TIMER_TICK, 250, None);
             }
         }
 
         pub fn hide(&mut self) {
-            hide_box(self.hwnd);
+            if let Some(sh) = shared(self.hwnd) {
+                hide_box(self.hwnd, sh);
+            }
         }
 
         /// The model changed: update texts, sizes and position.
         pub fn refresh(&mut self, model: &AppModel) {
-            // SAFETY: our state, UI thread.
-            if let Some(st) = unsafe { state(self.hwnd) } {
-                st.model = model.clone();
-                apply_view(self.hwnd, st);
+            if let Some(sh) = shared(self.hwnd) {
+                sh.state.borrow_mut().model = model.clone();
+                apply_view(self.hwnd, sh);
             }
         }
 
         /// The recipients for the "sending" line (from the disclosure, P4).
         pub fn set_recipients(&mut self, recipients: Vec<String>) {
-            // SAFETY: our state, UI thread.
-            if let Some(st) = unsafe { state(self.hwnd) } {
-                st.recipients = recipients;
+            if let Some(sh) = shared(self.hwnd) {
+                sh.state.borrow_mut().recipients = recipients;
             }
         }
 
         /// The theme changed (WM_SETTINGCHANGE "ImmersiveColorSet").
         pub fn set_palette(&mut self, p: Palette) {
-            // SAFETY: our state and window, UI thread.
+            let Some(sh) = shared(self.hwnd) else {
+                return;
+            };
+            let old = sh.look.replace(Look::new(p));
+            old.free();
+            ui_kit::apply_dark(self.hwnd, p.dark);
+            let controls: Vec<HWND> = sh.controls.borrow().values().copied().collect();
+            for c in controls {
+                ui_kit::set_control_theme(c, p.dark);
+            }
+            // SAFETY: repaint our window.
             unsafe {
-                if let Some(st) = state(self.hwnd) {
-                    st.palette = p;
-                    for b in st.brushes {
-                        let _ = DeleteObject(HGDIOBJ(b.0));
-                    }
-                    st.brushes = [
-                        CreateSolidBrush(COLORREF(colorref(p.surface))),
-                        CreateSolidBrush(COLORREF(colorref(p.sunken))),
-                    ];
-                    ui_kit::apply_dark(self.hwnd, p.dark);
-                    for c in st.controls.values() {
-                        ui_kit::set_control_theme(*c, p.dark);
-                    }
-                    let _ = InvalidateRect(Some(self.hwnd), None, true);
-                }
+                let _ = InvalidateRect(Some(self.hwnd), None, true);
             }
         }
 
@@ -741,9 +812,8 @@ mod win {
 
         /// The actions queued since the last call (after [`WM_APP_BOX`]).
         pub fn take_actions(&mut self) -> Vec<CommandAction> {
-            // SAFETY: our state, UI thread.
-            unsafe { state(self.hwnd) }
-                .map(|st| std::mem::take(&mut st.actions))
+            shared(self.hwnd)
+                .map(|sh| std::mem::take(&mut sh.state.borrow_mut().actions))
                 .unwrap_or_default()
         }
 
@@ -751,7 +821,7 @@ mod win {
         /// Esc closes. True when the message was handled.
         pub fn translate(&self, msg: &MSG) -> bool {
             // SAFETY: a message for our window or its children.
-            unsafe { self.is_visible() && IsDialogMessageW(self.hwnd, msg).as_bool() }
+            self.is_visible() && unsafe { IsDialogMessageW(self.hwnd, msg).as_bool() }
         }
     }
 
@@ -766,93 +836,89 @@ mod win {
         }
     }
 
-    fn hide_box(hwnd: HWND) {
-        // SAFETY: our window and state, UI thread.
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                return;
-            }
-            let _ = KillTimer(Some(hwnd), TIMER_TICK);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            if let Some(st) = state(hwnd) {
-                st.hidden_at = Some((st.clock)());
-                push(hwnd, st, CommandAction::Closed);
-            }
-        }
-    }
-
-    fn push(_hwnd: HWND, st: &mut State, a: CommandAction) {
-        st.actions.push(a);
+    fn push(sh: &Shared, a: CommandAction) {
+        let owner = {
+            let mut st = sh.state.borrow_mut();
+            st.actions.push(a);
+            st.owner
+        };
         // SAFETY: posting to the owner window.
         unsafe {
-            let _ = PostMessageW(Some(st.owner), WM_APP_BOX, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(owner), WM_APP_BOX, WPARAM(0), LPARAM(0));
         }
     }
 
-    fn build_controls(hwnd: HWND, st: &mut State) {
+    fn hide_box(hwnd: HWND, sh: &Shared) {
+        // SAFETY: a query on our window.
+        if sh.hiding.get() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return;
+        }
+        sh.hiding.set(true);
+        // SAFETY: our window and timer; SW_HIDE re-enters (WM_ACTIVATE),
+        // which `hiding` turns away.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_TICK);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        sh.state.borrow_mut().hidden_at = Some(now_ms());
+        push(sh, CommandAction::Closed);
+        sh.hiding.set(false);
+    }
+
+    fn build_controls(hwnd: HWND, sh: &Shared) {
         use ui_kit::{button, checkbox, combo, edit, label, set_cue};
         let r = [0, 0, 10, 10];
-        let mut add = |id: u16, h: HWND| {
-            st.controls.insert(id, h);
-        };
-        add(ids::STATUS, label(hwnd, ids::STATUS, "Freefall", r));
-        add(ids::GEAR, button(hwnd, ids::GEAR, "Settings", r));
-        add(ids::PROBLEM, label(hwnd, ids::PROBLEM, "", r));
-        add(ids::RETRY, button(hwnd, ids::RETRY, "Retry", r));
-        add(ids::SENDING, label(hwnd, ids::SENDING, "", r));
-        add(ids::OFFER_NOTE, label(hwnd, ids::OFFER_NOTE, "", r));
-        add(ids::OFFER_ACCEPT, button(hwnd, ids::OFFER_ACCEPT, "", r));
-        add(ids::OFFER_OTHER, button(hwnd, ids::OFFER_OTHER, "Other models", r));
-        add(ids::MIC, button(hwnd, ids::MIC, "Talk", r));
+        let mut m: HashMap<u16, HWND> = HashMap::new();
+        m.insert(ids::STATUS, label(hwnd, ids::STATUS, "Freefall", r));
+        m.insert(ids::GEAR, button(hwnd, ids::GEAR, "Settings", r));
+        m.insert(ids::PROBLEM, label(hwnd, ids::PROBLEM, "", r));
+        m.insert(ids::RETRY, button(hwnd, ids::RETRY, "Retry", r));
+        m.insert(ids::SENDING, label(hwnd, ids::SENDING, "", r));
+        m.insert(ids::OFFER_NOTE, label(hwnd, ids::OFFER_NOTE, "", r));
+        m.insert(ids::OFFER_ACCEPT, button(hwnd, ids::OFFER_ACCEPT, "", r));
+        m.insert(ids::OFFER_OTHER, button(hwnd, ids::OFFER_OTHER, "Other models", r));
+        m.insert(ids::MIC, button(hwnd, ids::MIC, "Talk", r));
         let ask = edit(hwnd, ids::ASK, "", r, false);
         set_cue(ask, "Ask Freefall to do something");
         subclass_ask(ask);
-        add(ids::ASK, ask);
-        add(ids::SUBMIT, ui_kit::default_button(hwnd, ids::SUBMIT, "Send", r));
-        add(ids::TALK_HINT, label(hwnd, ids::TALK_HINT, "", r));
-        add(ids::SHORTCUT_NOTE, label(hwnd, ids::SHORTCUT_NOTE, "", r));
-        add(ids::LIVE, checkbox(hwnd, ids::LIVE, "Live", r, false));
-        add(ids::LIVE_DETAIL, label(hwnd, ids::LIVE_DETAIL, "", r));
-        let titles: Vec<&str> = MODES.iter().map(|m| mode_title(*m)).collect();
-        add(ids::MODE, combo(hwnd, ids::MODE, &titles, 0, [0, 0, 10, 200]));
-        add(ids::MODE_NOTE, label(hwnd, ids::MODE_NOTE, "", r));
-        add(ids::ANSWER_HEAD, label(hwnd, ids::ANSWER_HEAD, "Answer", r));
-        add(ids::ANSWER_TEXT, edit(hwnd, ids::ANSWER_TEXT, "", r, true));
-        add(ids::COPY, button(hwnd, ids::COPY, "Copy", r));
-        add(ids::INSERT, button(hwnd, ids::INSERT, "Insert", r));
-        add(ids::REPORT, button(hwnd, ids::REPORT, "Copy a report", r));
-        add(ids::DISMISS, button(hwnd, ids::DISMISS, "Dismiss", r));
-        add(ids::ANSWER_NOTE, label(hwnd, ids::ANSWER_NOTE, "", r));
-        add(ids::NOW_HEAD, label(hwnd, ids::NOW_HEAD, "Now", r));
-        add(ids::STOP, button(hwnd, ids::STOP, "Stop", r));
-        add(ids::NOW_STEPS, label(hwnd, ids::NOW_STEPS, "", r));
-        add(ids::RECENT_HEAD, label(hwnd, ids::RECENT_HEAD, "Recent", r));
-        add(ids::SEE_ALL, button(hwnd, ids::SEE_ALL, "See all", r));
-        add(ids::RECENT, label(hwnd, ids::RECENT, "", r));
-        add(ids::HISTORY, button(hwnd, ids::HISTORY, "History", r));
-        add(ids::SETTINGS, button(hwnd, ids::SETTINGS, "Settings", r));
-        add(ids::QUIT, button(hwnd, ids::QUIT, "Quit", r));
-        for (id, c) in &st.controls {
-            let f = match *id {
-                ids::STATUS | ids::ANSWER_HEAD | ids::NOW_HEAD | ids::RECENT_HEAD => st.bold,
-                ids::SENDING
-                | ids::TALK_HINT
-                | ids::SHORTCUT_NOTE
-                | ids::LIVE_DETAIL
-                | ids::MODE_NOTE
-                | ids::ANSWER_NOTE
-                | ids::NOW_STEPS
-                | ids::RECENT
-                | ids::PROBLEM
-                | ids::OFFER_NOTE => st.small,
-                _ => st.body,
-            };
-            ui_kit::set_font(*c, f);
-            ui_kit::set_control_theme(*c, st.palette.dark);
+        m.insert(ids::ASK, ask);
+        m.insert(ids::SUBMIT, ui_kit::default_button(hwnd, ids::SUBMIT, "Send", r));
+        m.insert(ids::TALK_HINT, label(hwnd, ids::TALK_HINT, "", r));
+        m.insert(ids::SHORTCUT_NOTE, label(hwnd, ids::SHORTCUT_NOTE, "", r));
+        m.insert(ids::LIVE, checkbox(hwnd, ids::LIVE, "Live", r, false));
+        m.insert(ids::LIVE_DETAIL, label(hwnd, ids::LIVE_DETAIL, "", r));
+        let titles: Vec<&str> = MODES.iter().map(|x| mode_title(*x)).collect();
+        m.insert(ids::MODE, combo(hwnd, ids::MODE, &titles, 0, [0, 0, 10, 200]));
+        m.insert(ids::MODE_NOTE, label(hwnd, ids::MODE_NOTE, "", r));
+        m.insert(ids::ANSWER_HEAD, label(hwnd, ids::ANSWER_HEAD, "Answer", r));
+        m.insert(ids::ANSWER_TEXT, edit(hwnd, ids::ANSWER_TEXT, "", r, true));
+        m.insert(ids::COPY, button(hwnd, ids::COPY, "Copy", r));
+        m.insert(ids::INSERT, button(hwnd, ids::INSERT, "Insert", r));
+        m.insert(ids::REPORT, button(hwnd, ids::REPORT, "Copy a report", r));
+        m.insert(ids::DISMISS, button(hwnd, ids::DISMISS, "Dismiss", r));
+        m.insert(ids::ANSWER_NOTE, label(hwnd, ids::ANSWER_NOTE, "", r));
+        m.insert(ids::NOW_HEAD, label(hwnd, ids::NOW_HEAD, "Now", r));
+        m.insert(ids::STOP, button(hwnd, ids::STOP, "Stop", r));
+        m.insert(ids::NOW_STEPS, label(hwnd, ids::NOW_STEPS, "", r));
+        m.insert(ids::RECENT_HEAD, label(hwnd, ids::RECENT_HEAD, "Recent", r));
+        m.insert(ids::SEE_ALL, button(hwnd, ids::SEE_ALL, "See all", r));
+        m.insert(ids::RECENT, label(hwnd, ids::RECENT, "", r));
+        m.insert(ids::HISTORY, button(hwnd, ids::HISTORY, "History", r));
+        m.insert(ids::SETTINGS, button(hwnd, ids::SETTINGS, "Settings", r));
+        m.insert(ids::QUIT, button(hwnd, ids::QUIT, "Quit", r));
+        let dark = sh.look.get().palette.dark;
+        let fonts: Vec<(HWND, HFONT)> = {
+            let st = sh.state.borrow();
+            m.iter().map(|(id, h)| (*h, st.fonts.for_control(*id))).collect()
+        };
+        *sh.controls.borrow_mut() = m;
+        for (h, f) in fonts {
+            ui_kit::set_font(h, f);
+            ui_kit::set_control_theme(h, dark);
         }
     }
 
-    /// Height in DIPs of `text` wrapped at `width` DIPs in the small font.
+    /// Height in DIPs of `text` wrapped at `width` DIPs in `font`.
     fn measure(hwnd: HWND, font: HFONT, dpi: u32, text: &str, width: i32) -> i32 {
         if text.is_empty() {
             return 0;
@@ -912,21 +978,91 @@ mod win {
         }
     }
 
-    fn apply_view(hwnd: HWND, st: &mut State) {
-        let now = (st.clock)();
-        let v = CommandView::build(&st.model, &st.recipients, now);
-        let dpi = st.dpi;
-        let small = st.small;
-        let (rows, total) = layout(&v, &|t, w| measure(hwnd, small, dpi, t, w));
-        let c = |id: u16| st.controls.get(&id).copied().unwrap_or_default();
-        let set = |id: u16, t: &str| ui_kit::set_text(c(id), t);
-        // Texts.
+    /// The controls each row holds, `[x, y, w, h]` in DIPs.
+    fn placements(v: &CommandView, rows: &[(Slot, [i32; 4])]) -> Vec<(u16, [i32; 4])> {
+        let mut out: Vec<(u16, [i32; 4])> = Vec::new();
+        for (slot, r) in rows {
+            let [x, y, w, h] = *r;
+            let mut put = |id: u16, rr: [i32; 4]| out.push((id, rr));
+            match slot {
+                Slot::Header => {
+                    put(ids::STATUS, [x, y + 3, w - 90, h - 3]);
+                    put(ids::GEAR, [x + w - 80, y, 80, h]);
+                }
+                Slot::Problem => {
+                    put(ids::PROBLEM, [x, y, w - 70, h]);
+                    if v.problem.as_ref().is_some_and(|p| p.1) {
+                        put(ids::RETRY, [x + w - 62, y, 62, ROW]);
+                    }
+                }
+                Slot::Sending => put(ids::SENDING, *r),
+                Slot::OfferNote => put(ids::OFFER_NOTE, *r),
+                Slot::OfferButtons => {
+                    put(ids::OFFER_ACCEPT, [x, y, 170, h]);
+                    if v.offer.as_ref().is_some_and(|o| o.provider.is_some()) {
+                        put(ids::OFFER_OTHER, [x + 178, y, 110, h]);
+                    }
+                }
+                Slot::Ask => {
+                    put(ids::MIC, [x, y, 56, h]);
+                    put(ids::ASK, [x + 62, y, w - 62 - 62, h]);
+                    put(ids::SUBMIT, [x + w - 56, y, 56, h]);
+                }
+                Slot::TalkHint => put(ids::TALK_HINT, *r),
+                Slot::ShortcutNote => put(ids::SHORTCUT_NOTE, *r),
+                Slot::Live => {
+                    put(ids::LIVE, [x, y, 70, h]);
+                    put(ids::LIVE_DETAIL, [x + 76, y + 4, w - 76, h - 4]);
+                }
+                Slot::Mode => put(ids::MODE, [x, y, w, 200]),
+                Slot::ModeNote => put(ids::MODE_NOTE, *r),
+                Slot::AnswerHead => {
+                    put(ids::ANSWER_HEAD, [x, y + 3, w - 90, h - 3]);
+                    put(ids::DISMISS, [x + w - 80, y, 80, h]);
+                }
+                Slot::AnswerText => put(ids::ANSWER_TEXT, *r),
+                Slot::AnswerButtons => {
+                    put(ids::COPY, [x, y, 70, h]);
+                    if v.answer.as_ref().is_some_and(|a| a.can_insert) {
+                        put(ids::INSERT, [x + 78, y, 70, h]);
+                    } else {
+                        put(ids::REPORT, [x + 78, y, 110, h]);
+                    }
+                    put(ids::ANSWER_NOTE, [x + 196, y + 4, w - 196, h - 4]);
+                }
+                Slot::NowHead => {
+                    put(ids::NOW_HEAD, [x, y + 3, w - 70, h - 3]);
+                    put(ids::STOP, [x + w - 62, y, 62, h]);
+                }
+                Slot::NowSteps => put(ids::NOW_STEPS, *r),
+                Slot::RecentHead => {
+                    put(ids::RECENT_HEAD, [x, y + 3, w - 90, h - 3]);
+                    put(ids::SEE_ALL, [x + w - 80, y, 80, h]);
+                }
+                Slot::RecentList => put(ids::RECENT, *r),
+                Slot::Footer => {
+                    put(ids::HISTORY, [x, y, 70, h]);
+                    put(ids::SETTINGS, [x + 78, y, 80, h]);
+                    put(ids::QUIT, [x + w - 60, y, 60, h]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Rebuilds the view from the model and copies it into the controls.
+    fn apply_view(hwnd: HWND, sh: &Shared) {
+        let (v, rows, total, dpi, anchor) = {
+            let st = sh.state.borrow();
+            let v = CommandView::build(&st.model, &st.recipients, now_ms());
+            let (small, dpi) = (st.fonts.small, st.dpi);
+            let (rows, total) = layout(&v, &|t, w| measure(hwnd, small, dpi, t, w));
+            (v, rows, total, dpi, st.anchor)
+        };
+        let set = |id: u16, t: &str| ui_kit::set_text(control(sh, id), t);
         set(ids::STATUS, &format!("Freefall · {}", v.status));
-        if let Some((p, retry)) = &v.problem {
+        if let Some((p, _)) = &v.problem {
             set(ids::PROBLEM, p);
-            show(c(ids::RETRY), *retry);
-        } else {
-            show(c(ids::RETRY), false);
         }
         if let Some(s) = &v.sending {
             set(ids::SENDING, &format!("● {s}"));
@@ -934,39 +1070,28 @@ mod win {
         if let Some(o) = &v.offer {
             set(ids::OFFER_NOTE, &format!("⚠ {}", o.note));
             set(ids::OFFER_ACCEPT, &o.title);
-            show(c(ids::OFFER_OTHER), o.provider.is_some());
-        } else {
-            show(c(ids::OFFER_OTHER), false);
         }
         set(ids::MIC, if v.listening { "Stop" } else { "Talk" });
         set(ids::TALK_HINT, &v.talk_hint);
         if let Some(n) = &v.shortcut_note {
             set(ids::SHORTCUT_NOTE, n);
         }
-        ui_kit::set_checked(c(ids::LIVE), v.live);
+        ui_kit::set_checked(control(sh, ids::LIVE), v.live);
         set(ids::LIVE_DETAIL, &v.live_detail);
         // SAFETY: CB_SETCURSEL on our combo box.
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{CB_SETCURSEL, SendMessageW};
-            SendMessageW(c(ids::MODE), CB_SETCURSEL, Some(WPARAM(v.mode_index)), None);
+            SendMessageW(control(sh, ids::MODE), CB_SETCURSEL, Some(WPARAM(v.mode_index)), None);
         }
-        set(
-            ids::MODE_NOTE,
-            if MODES[v.mode_index] == Mode::Drive && !v.drive_allowed {
-                DRIVE_LOCKED_NOTE
-            } else {
-                &v.mode_note
-            },
-        );
+        let mode_note = if MODES[v.mode_index] == Mode::Drive && !v.drive_allowed {
+            DRIVE_LOCKED_NOTE
+        } else {
+            v.mode_note.as_str()
+        };
+        set(ids::MODE_NOTE, mode_note);
         if let Some(a) = &v.answer {
             set(ids::ANSWER_HEAD, &a.heading);
             set(ids::ANSWER_TEXT, &a.text.replace('\n', "\r\n"));
-            show(c(ids::INSERT), a.can_insert);
-            show(c(ids::REPORT), !a.can_insert);
             set(ids::ANSWER_NOTE, a.note.as_deref().unwrap_or(""));
-        } else {
-            show(c(ids::INSERT), false);
-            show(c(ids::REPORT), false);
         }
         if let Some(n) = &v.now {
             set(ids::NOW_HEAD, &format!("Now: {}   {}", n.title, n.elapsed));
@@ -976,92 +1101,30 @@ mod win {
             ids::RECENT,
             &v.recent_empty.clone().unwrap_or_else(|| v.recent.join("\n")),
         );
-        // Placement of each row's controls; hide every slot not laid out.
-        let mut visible: Vec<u16> = Vec::new();
-        let px = |r: [i32; 4]| ui_kit::scale_rect(r, dpi);
-        for (slot, r) in &rows {
-            let [x, y, w, h] = *r;
-            let mut place = |id: u16, rr: [i32; 4]| {
-                ui_kit::place(c(id), px(rr));
-                visible.push(id);
-            };
-            match slot {
-                Slot::Header => {
-                    place(ids::STATUS, [x, y + 3, w - 90, h - 3]);
-                    place(ids::GEAR, [x + w - 80, y, 80, h]);
+        // Each row's controls; every control not placed is hidden.
+        let placed = placements(&v, &rows);
+        let all: Vec<(u16, HWND)> = sh.controls.borrow().iter().map(|(i, h)| (*i, *h)).collect();
+        for (id, h) in all {
+            match placed.iter().find(|(p, _)| *p == id) {
+                Some((_, r)) => {
+                    ui_kit::place(h, ui_kit::scale_rect(*r, dpi));
+                    show(h, true);
                 }
-                Slot::Problem => {
-                    place(ids::PROBLEM, [x, y, w - 70, h]);
-                    place(ids::RETRY, [x + w - 62, y, 62, ROW]);
-                }
-                Slot::Sending => place(ids::SENDING, *r),
-                Slot::OfferNote => place(ids::OFFER_NOTE, *r),
-                Slot::OfferButtons => {
-                    place(ids::OFFER_ACCEPT, [x, y, 170, h]);
-                    place(ids::OFFER_OTHER, [x + 178, y, 110, h]);
-                }
-                Slot::Ask => {
-                    place(ids::MIC, [x, y, 56, h]);
-                    place(ids::ASK, [x + 62, y, w - 62 - 62, h]);
-                    place(ids::SUBMIT, [x + w - 56, y, 56, h]);
-                }
-                Slot::TalkHint => place(ids::TALK_HINT, *r),
-                Slot::ShortcutNote => place(ids::SHORTCUT_NOTE, *r),
-                Slot::Live => {
-                    place(ids::LIVE, [x, y, 70, h]);
-                    place(ids::LIVE_DETAIL, [x + 76, y + 4, w - 76, h - 4]);
-                }
-                Slot::Mode => place(ids::MODE, [x, y, w, 200]),
-                Slot::ModeNote => place(ids::MODE_NOTE, *r),
-                Slot::AnswerHead => {
-                    place(ids::ANSWER_HEAD, [x, y + 3, w - 90, h - 3]);
-                    place(ids::DISMISS, [x + w - 80, y, 80, h]);
-                }
-                Slot::AnswerText => place(ids::ANSWER_TEXT, *r),
-                Slot::AnswerButtons => {
-                    place(ids::COPY, [x, y, 70, h]);
-                    if v.answer.as_ref().is_some_and(|a| a.can_insert) {
-                        place(ids::INSERT, [x + 78, y, 70, h]);
-                    } else {
-                        place(ids::REPORT, [x + 78, y, 110, h]);
-                    }
-                    place(ids::ANSWER_NOTE, [x + 196, y + 4, w - 196, h - 4]);
-                }
-                Slot::NowHead => {
-                    place(ids::NOW_HEAD, [x, y + 3, w - 70, h - 3]);
-                    place(ids::STOP, [x + w - 62, y, 62, h]);
-                }
-                Slot::NowSteps => place(ids::NOW_STEPS, *r),
-                Slot::RecentHead => {
-                    place(ids::RECENT_HEAD, [x, y + 3, w - 90, h - 3]);
-                    place(ids::SEE_ALL, [x + w - 80, y, 80, h]);
-                }
-                Slot::RecentList => place(ids::RECENT, *r),
-                Slot::Footer => {
-                    place(ids::HISTORY, [x, y, 70, h]);
-                    place(ids::SETTINGS, [x + 78, y, 80, h]);
-                    place(ids::QUIT, [x + w - 60, y, 60, h]);
-                }
+                None => show(h, false),
             }
         }
-        for (id, h) in &st.controls {
-            let on = visible.contains(id)
-                && !(*id == ids::RETRY && !v.problem.as_ref().is_some_and(|p| p.1))
-                && !(*id == ids::OFFER_OTHER && !v.offer.as_ref().is_some_and(|o| o.provider.is_some()));
-            show(*h, on);
-        }
         // Size and position.
-        let (work, cursor) = work_area(st.anchor);
+        let (work, cursor) = work_area(anchor);
         let max_h = max_height(work[3] - work[1], scale(RESERVE, dpi));
         let w = scale(WIDTH, dpi);
         let h = scale(total, dpi).min(if max_h > 0 { max_h } else { i32::MAX });
-        let [x, y] = popup_position(st.anchor, [w, h], work, cursor);
+        let [x, y] = popup_position(anchor, [w, h], work, cursor);
         // SAFETY: our window.
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             let _ = InvalidateRect(Some(hwnd), None, true);
         }
-        st.view = v;
+        sh.state.borrow_mut().view = v;
     }
 
     /// The ask field: Enter sends and Esc closes even when the app's loop
@@ -1078,7 +1141,7 @@ mod win {
     unsafe extern "system" fn ask_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // SAFETY: called by the system for our subclassed edit control.
         unsafe {
-            let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd).unwrap_or_default();
+            let parent = GetParent(hwnd).unwrap_or_default();
             match msg {
                 WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => {
                     let _ = PostMessageW(Some(parent), WM_COMMAND, WPARAM(ids::SUBMIT as usize), LPARAM(0));
@@ -1106,18 +1169,103 @@ mod win {
         }
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        // SAFETY: the system calls this for our window on the UI thread;
-        // the state pointer is valid until WM_NCDESTROY frees it.
-        unsafe {
-            let Some(st) = state(hwnd) else {
-                return DefWindowProcW(hwnd, msg, wp, lp);
+    /// Ids whose WM_COMMAND is a user action (not an EN_* or CBN_* note).
+    fn is_action(id: u16, code: u32) -> bool {
+        const BN_CLICKED: u32 = 0;
+        match id {
+            ids::MODE => code == CBN_SELCHANGE,
+            ids::ASK | ids::ANSWER_TEXT => false,
+            _ => code == BN_CLICKED,
+        }
+    }
+
+    fn on_command(hwnd: HWND, sh: &Shared, id: u16, code: u32) {
+        if id == IDCANCEL {
+            hide_box(hwnd, sh);
+            return;
+        }
+        if !is_action(id, code) {
+            return;
+        }
+        let ask = ui_kit::get_text(control(sh, ids::ASK));
+        let live = ui_kit::is_checked(control(sh, ids::LIVE));
+        let mode = ui_kit::combo_selection(control(sh, ids::MODE));
+        let (action, mode_index) = {
+            let Ok(st) = sh.state.try_borrow() else {
+                return;
             };
+            (action_for(id, &ask, &st.view, live, mode), st.view.mode_index)
+        };
+        let Some(action) = action else {
+            return;
+        };
+        match &action {
+            CommandAction::Submit(_) => ui_kit::set_text(control(sh, ids::ASK), ""),
+            CommandAction::DriveLocked => {
+                // Back to the mode in force; the owner opens Settings.
+                // SAFETY: CB_SETCURSEL on our combo box.
+                unsafe {
+                    SendMessageW(control(sh, ids::MODE), CB_SETCURSEL, Some(WPARAM(mode_index)), None);
+                }
+            }
+            CommandAction::InsertAnswer(text) => {
+                // Give the focus back, then insert after a moment.
+                let prev = {
+                    let mut st = sh.state.borrow_mut();
+                    st.pending_insert = Some(text.clone());
+                    st.previous.take()
+                };
+                hide_box(hwnd, sh);
+                // SAFETY: the user's previous window (checked alive) and our timer.
+                unsafe {
+                    if let Some(p) = prev
+                        && IsWindow(Some(p)).as_bool()
+                    {
+                        let _ = SetForegroundWindow(p);
+                    }
+                    SetTimer(Some(hwnd), TIMER_INSERT, INSERT_DELAY_MS, None);
+                }
+                return;
+            }
+            CommandAction::Quit | CommandAction::Settings | CommandAction::History | CommandAction::OtherModels => {
+                hide_box(hwnd, sh)
+            }
+            _ => {}
+        }
+        push(sh, action);
+    }
+
+    fn on_dpi(hwnd: HWND, sh: &Shared, dpi: u32) {
+        let fonts: Vec<(HWND, HFONT)> = {
+            let mut st = sh.state.borrow_mut();
+            st.dpi = dpi;
+            st.fonts.free();
+            st.fonts = Fonts::new(dpi);
+            sh.controls
+                .borrow()
+                .iter()
+                .map(|(id, h)| (*h, st.fonts.for_control(*id)))
+                .collect()
+        };
+        for (h, f) in fonts {
+            ui_kit::set_font(h, f);
+        }
+        apply_view(hwnd, sh);
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let Some(sh) = shared(hwnd) else {
+            // SAFETY: default handling before the state is set.
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        };
+        // SAFETY: the system calls this for our window on the UI thread;
+        // `sh` stays valid until WM_NCDESTROY, which frees it last.
+        unsafe {
             match msg {
                 WM_ERASEBKGND => {
                     let mut r = RECT::default();
                     let _ = GetClientRect(hwnd, &mut r);
-                    FillRect(HDC(wp.0 as *mut c_void), &r, st.brushes[0]);
+                    FillRect(HDC(wp.0 as *mut c_void), &r, sh.look.get().surface);
                     LRESULT(1)
                 }
                 WM_PAINT => {
@@ -1129,127 +1277,66 @@ mod win {
                 WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
                     let dc = HDC(wp.0 as *mut c_void);
                     let child = HWND(lp.0 as *mut c_void);
-                    let id = st
+                    let id = sh
                         .controls
-                        .iter()
-                        .find(|(_, h)| **h == child)
-                        .map(|(i, _)| *i)
+                        .try_borrow()
+                        .ok()
+                        .and_then(|m| m.iter().find(|(_, h)| **h == child).map(|(i, _)| *i))
                         .unwrap_or(0);
+                    let look = sh.look.get();
                     let (bg, brush) = if msg == WM_CTLCOLOREDIT || id == ids::ANSWER_TEXT {
-                        (st.palette.sunken, st.brushes[1])
+                        (look.palette.sunken, look.sunken)
                     } else {
-                        (st.palette.surface, st.brushes[0])
+                        (look.palette.surface, look.surface)
                     };
-                    SetTextColor(dc, COLORREF(colorref(color_for(id, &st.palette))));
+                    SetTextColor(dc, COLORREF(colorref(color_for(id, &look.palette))));
                     SetBkColor(dc, COLORREF(colorref(bg)));
                     LRESULT(brush.0 as isize)
                 }
                 DM_GETDEFID => LRESULT(((DC_HASDEFID as isize) << 16) | ids::SUBMIT as isize),
                 WM_COMMAND => {
-                    let id = (wp.0 & 0xFFFF) as u16;
-                    let code = ((wp.0 >> 16) & 0xFFFF) as u32;
-                    if id == 2 {
-                        // IDCANCEL from IsDialogMessage (Esc).
-                        hide_box(hwnd);
-                        return LRESULT(0);
-                    }
-                    if id == ids::MODE && code != CBN_SELCHANGE {
-                        return LRESULT(0);
-                    }
-                    let c = |i: u16| st.controls.get(&i).copied().unwrap_or_default();
-                    let ask = ui_kit::get_text(c(ids::ASK));
-                    let live = ui_kit::is_checked(c(ids::LIVE));
-                    let mode = ui_kit::combo_selection(c(ids::MODE));
-                    let Some(action) = action_for(id, &ask, &st.view, live, mode) else {
-                        return LRESULT(0);
-                    };
-                    match &action {
-                        CommandAction::Submit(_) => ui_kit::set_text(c(ids::ASK), ""),
-                        CommandAction::DriveLocked => {
-                            // Back to the mode in force.
-                            use windows::Win32::UI::WindowsAndMessaging::{CB_SETCURSEL, SendMessageW};
-                            SendMessageW(c(ids::MODE), CB_SETCURSEL, Some(WPARAM(st.view.mode_index)), None);
-                        }
-                        CommandAction::InsertAnswer(text) => {
-                            // Give the focus back, then insert after a moment.
-                            st.pending_insert = Some(text.clone());
-                            let prev = st.previous.take();
-                            hide_box(hwnd);
-                            if let Some(p) = prev
-                                && IsWindow(Some(p)).as_bool()
-                            {
-                                let _ = SetForegroundWindow(p);
-                            }
-                            SetTimer(Some(hwnd), TIMER_INSERT, INSERT_DELAY_MS, None);
-                            return LRESULT(0);
-                        }
-                        CommandAction::Quit | CommandAction::Settings | CommandAction::History => hide_box(hwnd),
-                        _ => {}
-                    }
-                    push(hwnd, st, action);
+                    on_command(hwnd, sh, (wp.0 & 0xFFFF) as u16, ((wp.0 >> 16) & 0xFFFF) as u32);
                     LRESULT(0)
                 }
                 WM_TIMER if wp.0 == TIMER_TICK => {
-                    if st.model.now.is_some() || st.model.confirm.is_some() {
-                        apply_view(hwnd, st);
+                    let ticking = sh
+                        .state
+                        .try_borrow()
+                        .is_ok_and(|st| st.model.now.is_some() || st.model.confirm.is_some());
+                    if ticking {
+                        apply_view(hwnd, sh);
                     }
                     LRESULT(0)
                 }
                 WM_TIMER if wp.0 == TIMER_INSERT => {
                     let _ = KillTimer(Some(hwnd), TIMER_INSERT);
-                    if let Some(t) = st.pending_insert.take() {
-                        push(hwnd, st, CommandAction::InsertAnswer(t));
+                    let text = sh.state.borrow_mut().pending_insert.take();
+                    if let Some(t) = text {
+                        push(sh, CommandAction::InsertAnswer(t));
                     }
                     LRESULT(0)
                 }
                 WM_ACTIVATE => {
                     if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                        hide_box(hwnd);
+                        hide_box(hwnd, sh);
                     }
                     LRESULT(0)
                 }
                 WM_CLOSE => {
-                    hide_box(hwnd);
+                    hide_box(hwnd, sh);
                     LRESULT(0)
                 }
                 WM_DPICHANGED => {
-                    st.dpi = ((wp.0 >> 16) & 0xFFFF) as u32;
-                    for f in [st.body, st.small, st.bold] {
-                        ui_kit::delete_font(f);
-                    }
-                    st.body = ui_kit::font(type_scale::BODY, false, st.dpi);
-                    st.small = ui_kit::font(type_scale::CALLOUT, false, st.dpi);
-                    st.bold = ui_kit::font(type_scale::HEADLINE, true, st.dpi);
-                    let ids_fonts: Vec<(HWND, HFONT)> = st
-                        .controls
-                        .iter()
-                        .map(|(id, h)| {
-                            let f = match *id {
-                                ids::STATUS | ids::ANSWER_HEAD | ids::NOW_HEAD | ids::RECENT_HEAD => st.bold,
-                                ids::ASK | ids::ANSWER_TEXT => st.body,
-                                _ if GetFocus() == *h => st.body,
-                                _ => st.small,
-                            };
-                            (*h, f)
-                        })
-                        .collect();
-                    for (h, f) in ids_fonts {
-                        ui_kit::set_font(h, f);
-                    }
-                    apply_view(hwnd, st);
+                    on_dpi(hwnd, sh, ((wp.0 >> 16) & 0xFFFF) as u32);
                     LRESULT(0)
                 }
                 WM_NCDESTROY => {
-                    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
+                    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shared;
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     if !p.is_null() {
-                        let st = Box::from_raw(p);
-                        for f in [st.body, st.small, st.bold] {
-                            ui_kit::delete_font(f);
-                        }
-                        for b in st.brushes {
-                            let _ = DeleteObject(HGDIOBJ(b.0));
-                        }
+                        let sh = Box::from_raw(p);
+                        sh.state.borrow().fonts.free();
+                        sh.look.get().free();
                     }
                     DefWindowProcW(hwnd, msg, wp, lp)
                 }
