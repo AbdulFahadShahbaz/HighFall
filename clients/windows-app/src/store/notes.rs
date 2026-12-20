@@ -129,9 +129,93 @@ pub fn choices(running: &[String], own: &str) -> Vec<String> {
     out
 }
 
+/// The app's copy of the notes, read off the UI thread, and the order of
+/// its reads and changes: one change at a time, and a read that a change
+/// overtook is dropped (it may predate the change) and made again.
+#[derive(Debug, Default)]
+pub struct NotesCache {
+    notes: Option<Vec<(String, String)>>,
+    /// The generation a running read started in.
+    reading: Option<u64>,
+    /// Bumped when a change finishes.
+    generation: u64,
+    changing: bool,
+}
+
+/// Why an add or remove waits.
+pub const NOTE_CHANGE_BUSY: &str = "A note is being saved; try again in a moment.";
+
+impl NotesCache {
+    /// The notes read last (none yet: empty).
+    pub fn shown(&self) -> Vec<(String, String)> {
+        self.notes.clone().unwrap_or_default()
+    }
+
+    /// A read to start now (its generation), when none is current or running.
+    pub fn start_read(&mut self) -> Option<u64> {
+        if self.notes.is_some() || self.reading.is_some() {
+            return None;
+        }
+        self.reading = Some(self.generation);
+        Some(self.generation)
+    }
+
+    /// A read started in `generation` ended; false when a change finished
+    /// meanwhile (the result is dropped and the next look reads again).
+    pub fn read_done(&mut self, generation: u64, notes: Result<Vec<(String, String)>, String>) -> bool {
+        self.reading = None;
+        if generation != self.generation {
+            return false;
+        }
+        self.notes = Some(notes.unwrap_or_default());
+        true
+    }
+
+    /// An add or remove may start (one at a time).
+    pub fn start_change(&mut self) -> Result<(), String> {
+        if self.changing {
+            return Err(NOTE_CHANGE_BUSY.into());
+        }
+        self.changing = true;
+        Ok(())
+    }
+
+    /// The add or remove ended: what was read is stale.
+    pub fn change_done(&mut self) {
+        self.changing = false;
+        self.generation += 1;
+        self.notes = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(app: &str) -> Vec<(String, String)> {
+        vec![(app.to_string(), "sign as Sam".to_string())]
+    }
+
+    #[test]
+    fn a_read_overtaken_by_a_change_is_dropped_and_made_again() {
+        let mut c = NotesCache::default();
+        let first = c.start_read().unwrap();
+        assert_eq!(c.start_read(), None, "one read at a time");
+        c.start_change().unwrap();
+        assert_eq!(c.start_change(), Err(NOTE_CHANGE_BUSY.into()), "one change at a time");
+        // The add ends before the read that may have missed it.
+        c.change_done();
+        assert_eq!(c.start_read(), None, "the old read still runs");
+        assert!(!c.read_done(first, Ok(vec![])), "stale: dropped");
+        assert_eq!(c.shown(), vec![]);
+        let again = c.start_read().expect("read again");
+        assert!(c.read_done(again, Ok(note("Mail"))));
+        assert_eq!(c.shown(), note("Mail"));
+        assert_eq!(c.start_read(), None, "kept until the next change");
+        c.start_change().unwrap();
+        c.change_done();
+        assert!(c.start_read().is_some());
+    }
 
     #[test]
     fn arguments() {

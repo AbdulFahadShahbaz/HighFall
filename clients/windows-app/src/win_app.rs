@@ -190,9 +190,8 @@ struct App {
     /// Background jobs' results for the UI thread.
     jobs: Queue<Job>,
     /// The app notes (`freefall notes --json list`), read off the UI
-    /// thread; None: not read yet or changed.
-    notes: Option<Vec<(String, String)>>,
-    notes_loading: bool,
+    /// thread, and their reads and changes in order.
+    notes: store::notes::NotesCache,
     /// The update flow and the folder of its MSIs and state.
     updates: UpdateFlow,
     installer: system::updates::Installer,
@@ -496,8 +495,7 @@ impl App {
             revive_at: 0,
             rollback_offered: false,
             jobs: queue(),
-            notes: None,
-            notes_loading: false,
+            notes: Default::default(),
             updates: UpdateFlow::new(),
             update_cancel: None,
             install_job: false,
@@ -2281,24 +2279,22 @@ impl PagesHost for AppPages {
     /// reads them off the UI thread and the pane reloads when they come.
     fn app_notes(&self) -> Vec<(String, String)> {
         with_app(|a| {
-            if a.notes.is_none() && !a.notes_loading {
-                a.notes_loading = true;
+            if let Some(generation) = a.notes.start_read() {
                 spawn_job(
                     &a.jobs,
                     a.hwnd,
                     || notes(store::NotesOp::List),
-                    |r| {
+                    move |r| {
                         let r = r.and_then(|r| r);
                         let problem = r.as_ref().err().cloned();
-                        with_app(|a| {
-                            a.notes_loading = false;
-                            a.notes = Some(r.unwrap_or_default());
-                        });
-                        pages::background_done(problem.as_deref());
+                        // A read a change overtook is dropped; the reload
+                        // below reads again.
+                        let kept = with_app(|a| a.notes.read_done(generation, r)).unwrap_or(false);
+                        pages::background_done(problem.as_deref().filter(|_| kept));
                     },
                 );
             }
-            a.notes.clone().unwrap_or_default()
+            a.notes.shown()
         })
         .unwrap_or_default()
     }
@@ -2387,13 +2383,17 @@ fn key_saved(account: &str, key: &str, verdict: store::KeyVerdict) -> String {
 /// A notes change off the UI thread; the pane shows `line` (or the error)
 /// and reads the notes again.
 fn note_job(op: store::NotesOp, line: String) -> Result<(), String> {
-    let (jobs, hwnd) = with_app(|a| (a.jobs.clone(), a.hwnd)).ok_or("Freefall is busy; try again.")?;
+    let (jobs, hwnd) = with_app(|a| {
+        a.notes.start_change()?;
+        Ok::<_, String>((a.jobs.clone(), a.hwnd))
+    })
+    .unwrap_or_else(|| Err("Freefall is busy; try again.".into()))?;
     spawn_job(
         &jobs,
         hwnd,
         move || notes(op),
         move |r| {
-            with_app(|a| a.notes = None);
+            with_app(|a| a.notes.change_done());
             let shown = match r.and_then(|r| r) {
                 Ok(_) => line,
                 Err(e) => e,
