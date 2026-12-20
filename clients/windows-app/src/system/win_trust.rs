@@ -11,7 +11,9 @@
 //! file into `cfg(windows)` and every `cfg(not(any()))` into
 //! `cfg(not(windows))`. Until then `verify_msi` refuses every installer (the
 //! safe side). The code below was compiled and clippy-clean with those
-//! features enabled.
+//! features enabled (plus `Win32_Security_Cryptography_Catalog` and
+//! `Win32_Security_Cryptography_Sip`, which the WTHelper functions need),
+//! and refused a junk file with 0x800B0003.
 
 use std::path::Path;
 
@@ -33,6 +35,7 @@ pub fn trust_error(code: i32) -> String {
         0x800B_010C => "its certificate was revoked",
         0x800B_0111 => "its signer is explicitly distrusted on this computer",
         0x800B_0004 => "Windows has no trust provider for it",
+        0x800B_0003 => "it is not a signed installer Windows can check",
         0x8009_2026 | 0x800B_010E => "Windows could not check its certificate (offline?)",
         _ => "Windows could not verify its signature",
     };
@@ -145,6 +148,8 @@ mod tests {
         assert!(trust_error(0x800B_0100u32 as i32).contains("not signed"));
         assert!(trust_error(0x8009_6010u32 as i32).contains("does not match"));
         assert!(trust_error(0x800B_010Cu32 as i32).contains("revoked"));
+        // What WinVerifyTrust says for a file that is not an MSI at all.
+        assert!(trust_error(0x800B_0003u32 as i32).contains("not a signed installer"));
         assert!(trust_error(0x1234).contains("could not verify") && trust_error(0x1234).contains("0x00001234"));
     }
 
