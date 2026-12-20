@@ -63,60 +63,76 @@ mod real {
             let _ = self.set_limits(JOB_OBJECT_LIMIT(0));
         }
 
-        /// The ids of the processes in the job now (the first 256).
+        /// The ids of the processes in the job now (a browser restoring a
+        /// large session can bring many: the list grows to hold them).
         fn pids(&self) -> Vec<u32> {
-            #[repr(C)]
-            struct List {
-                head: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-                more: [usize; 255],
-            }
-            let mut list = List {
-                head: JOBOBJECT_BASIC_PROCESS_ID_LIST::default(),
-                more: [0; 255],
-            };
-            // SAFETY: our own job handle; the buffer is as large as said, and
-            // the ids follow the header's first one in memory.
-            unsafe {
-                if QueryInformationJobObject(
-                    Some(self.0),
-                    JobObjectBasicProcessIdList,
-                    &mut list as *mut _ as *mut core::ffi::c_void,
-                    size_of::<List>() as u32,
-                    None,
-                )
-                .is_err()
-                {
-                    return vec![];
+            let header = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+            let mut cap = 256usize;
+            loop {
+                // usize-aligned room for the header and `cap` ids.
+                let mut buf = vec![0usize; header + cap];
+                let list = buf.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST;
+                // SAFETY: our own job handle; the buffer is as large as said
+                // and aligned for the header, the ids following it.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        Some(self.0),
+                        JobObjectBasicProcessIdList,
+                        list as *mut core::ffi::c_void,
+                        (buf.len() * size_of::<usize>()) as u32,
+                        None,
+                    )
                 }
-                let n = (list.head.NumberOfProcessIdsInList as usize).min(256);
-                let ids = std::ptr::addr_of!(list.head.ProcessIdList) as *const usize;
-                (0..n).map(|i| *ids.add(i) as u32).collect()
+                .is_ok();
+                // SAFETY: the header sits at the start of `buf`.
+                let (assigned, listed) = unsafe {
+                    (
+                        (*list).NumberOfAssignedProcesses as usize,
+                        (*list).NumberOfProcessIdsInList as usize,
+                    )
+                };
+                if !ok && assigned > cap && cap < 1 << 16 {
+                    cap = assigned + 64;
+                    continue;
+                }
+                return buf[header..header + listed.min(cap)]
+                    .iter()
+                    .map(|&id| id as u32)
+                    .collect();
             }
         }
 
         /// Ends every process in the job except window apps
         /// ([`super::spared`]: a browser the command opened, say); a
-        /// process whose program cannot be read is ended too.
+        /// process whose program cannot be read is ended too. Passes again
+        /// while a pass ended something (a helper started meanwhile).
         pub fn end_all_but_windows(&self) {
-            for pid in self.pids() {
-                // SAFETY: a handle opened here and closed below.
-                let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid) })
-                else {
-                    continue;
-                };
-                let mut buf = [0u16; 1024];
-                let mut len = buf.len() as u32;
-                // SAFETY: `buf` holds `len` UTF-16 units.
-                let image =
-                    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }
-                        .ok()
-                        .map(|()| String::from_utf16_lossy(&buf[..len as usize]));
-                if !super::spared(image.and_then(|p| super::image_subsystem(std::path::Path::new(&p)))) {
-                    // SAFETY: a process handle with PROCESS_TERMINATE.
-                    let _ = unsafe { TerminateProcess(h, 1) };
+            for _ in 0..4 {
+                let mut ended = false;
+                for pid in self.pids() {
+                    // SAFETY: a handle opened here and closed below.
+                    let Ok(h) =
+                        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid) })
+                    else {
+                        continue;
+                    };
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    // SAFETY: `buf` holds `len` UTF-16 units.
+                    let image =
+                        unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }
+                            .ok()
+                            .map(|()| String::from_utf16_lossy(&buf[..len as usize]));
+                    if !super::spared(image.and_then(|p| super::image_subsystem(std::path::Path::new(&p)))) {
+                        // SAFETY: a process handle with PROCESS_TERMINATE.
+                        ended |= unsafe { TerminateProcess(h, 1) }.is_ok();
+                    }
+                    // SAFETY: opened above, closed once.
+                    let _ = unsafe { CloseHandle(h) };
                 }
-                // SAFETY: opened above, closed once.
-                let _ = unsafe { CloseHandle(h) };
+                if !ended {
+                    break;
+                }
             }
         }
 
