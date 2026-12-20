@@ -411,6 +411,11 @@ pub trait SecretStore: Send + Sync {
 pub trait HostApi: Send {
     fn send(&self, c: HostCommand);
     fn status(&self) -> ConnStatus;
+    /// Text the user sent waits for a session (the worker's queue): an
+    /// install or rollback now would lose it (Mac `pendingText`).
+    fn pending_text(&self) -> bool {
+        false
+    }
 }
 
 /// The settings store (P2).

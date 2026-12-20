@@ -1089,7 +1089,7 @@ impl App {
                     task: self.model.task_running(),
                     confirm_open: self.model.confirm.is_some(),
                     held_keys: self.voice.listening(),
-                    pending_text: false,
+                    pending_text: self.handle.pending_text(),
                 };
                 let Ok(exe) = std::env::current_exe() else { return };
                 let r = system::install_downloaded(
@@ -1261,7 +1261,7 @@ impl App {
             task: self.model.task_running(),
             confirm_open: self.model.confirm.is_some(),
             held_keys: self.voice.listening(),
-            pending_text: false,
+            pending_text: self.handle.pending_text(),
         };
         let Ok(exe) = std::env::current_exe() else { return };
         let r = system::install_rollback(

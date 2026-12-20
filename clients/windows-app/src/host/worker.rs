@@ -17,6 +17,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -135,6 +136,9 @@ pub struct Worker<F: SessionFactory> {
     /// A session was open before this one: say so when it is back.
     was_ready: bool,
     status: Arc<Mutex<ConnStatus>>,
+    /// How many texts wait for a session (the queue's length), shared with
+    /// the UI: installing or rolling back now would lose them.
+    queued: Arc<AtomicUsize>,
     done: bool,
 }
 
@@ -252,8 +256,18 @@ impl<F: SessionFactory> Worker<F> {
             retry_at: None,
             was_ready: false,
             status: Arc::new(Mutex::new(ConnStatus::Off)),
+            queued: Arc::new(AtomicUsize::new(0)),
             done: false,
         }
+    }
+
+    /// How many texts wait for a session, shared with [`Host`].
+    pub fn queued_handle(&self) -> Arc<AtomicUsize> {
+        self.queued.clone()
+    }
+
+    fn sync_queued(&self) {
+        self.queued.store(self.queue.len(), Ordering::SeqCst);
     }
 
     /// The status the UI last heard, shared with [`Host`].
@@ -296,6 +310,11 @@ impl<F: SessionFactory> Worker<F> {
 
     /// One command from the UI.
     pub fn handle(&mut self, c: HostCommand) {
+        self.handle_command(c);
+        self.sync_queued();
+    }
+
+    fn handle_command(&mut self, c: HostCommand) {
         let now = self.clock.now_ms();
         match c {
             HostCommand::Connect(spec) => {
@@ -558,6 +577,11 @@ impl<F: SessionFactory> Worker<F> {
 
     /// One turn of the loop after the commands.
     pub fn tick(&mut self) {
+        self.tick_once();
+        self.sync_queued();
+    }
+
+    fn tick_once(&mut self) {
         if self.live.is_none() {
             if let Some(at) = self.retry_at
                 && self.clock.now_ms() >= at
@@ -879,6 +903,7 @@ pub struct Host {
     tx: Sender<HostCommand>,
     join: Option<JoinHandle<()>>,
     status: Arc<Mutex<ConnStatus>>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Host {
@@ -903,11 +928,14 @@ impl Host {
         let (tx, rx) = channel::<HostCommand>();
         let status = Arc::new(Mutex::new(ConnStatus::Off));
         let shared = status.clone();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let shared_queued = queued.clone();
         let join = std::thread::Builder::new()
             .name("freefall-session".into())
             .spawn(move || {
                 let mut w = Worker::new(f, sink, clock, consent, opts);
                 w.status = shared;
+                w.queued = shared_queued;
                 while !w.is_done() {
                     match rx.recv_timeout(w.wait_hint()) {
                         Ok(c) => {
@@ -926,7 +954,12 @@ impl Host {
                 }
             })
             .ok();
-        Host { tx, join, status }
+        Host {
+            tx,
+            join,
+            status,
+            queued,
+        }
     }
 
     pub fn send(&self, c: HostCommand) {
@@ -958,6 +991,7 @@ impl Drop for Host {
 pub struct HostHandle {
     tx: Sender<HostCommand>,
     status: Arc<Mutex<ConnStatus>>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Host {
@@ -965,6 +999,7 @@ impl Host {
         HostHandle {
             tx: self.tx.clone(),
             status: self.status.clone(),
+            queued: self.queued.clone(),
         }
     }
 }
@@ -976,6 +1011,9 @@ impl HostApi for HostHandle {
     fn status(&self) -> ConnStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or(ConnStatus::Off)
     }
+    fn pending_text(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) > 0
+    }
 }
 
 impl HostApi for Host {
@@ -984,6 +1022,9 @@ impl HostApi for Host {
     }
     fn status(&self) -> ConnStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or(ConnStatus::Off)
+    }
+    fn pending_text(&self) -> bool {
+        self.queued.load(Ordering::SeqCst) > 0
     }
 }
 
@@ -1237,12 +1278,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_or_disconnect_empties_the_shared_queue_count() {
+        let mut r = Rig::new("queue-count", true);
+        let queued = r.w.queued_handle();
+        r.w.handle(text("one"));
+        assert_eq!(queued.load(Ordering::SeqCst), 1);
+        r.w.handle(HostCommand::Stop);
+        assert_eq!(queued.load(Ordering::SeqCst), 0, "a stop drops waiting text");
+        r.w.handle(text("two"));
+        r.w.handle(HostCommand::Disconnect);
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn queued_text_goes_out_after_memory_once_the_session_opens() {
         let mut r = Rig::new("queue", true);
+        let queued = r.w.queued_handle();
         r.w.handle(text("before any spec"));
         assert!(matches!(&r.events()[..], [HostEvent::Notice(n)] if n == NOT_CONNECTED));
         r.w.handle(text("open notepad"));
+        // The UI's install gate sees the waiting text (Mac `pendingText`).
+        assert_eq!(queued.load(Ordering::SeqCst), 2);
         let (mut b, create) = r.open(spec());
+        assert_eq!(queued.load(Ordering::SeqCst), 0, "sent once the session opened");
         assert_eq!(
             create["client"].as_str().unwrap().split('/').next(),
             Some("freefall-app")
